@@ -7,6 +7,7 @@ import {
   formToStoreProxy,
   formToStoreVisitor,
   storeProxyToForm,
+  storeVisitorToForm,
 } from '../src/types/proxy-converters'
 
 describe('proxy converters', () => {
@@ -305,5 +306,232 @@ describe('proxy converters', () => {
     })
 
     expect(formToStoreProxy(emptyForm).tcp?.transport).toBeUndefined()
+  })
+
+  it('serializes pluginType without localIP/localPort and spreads pluginConfig', () => {
+    const form = createDefaultProxyForm()
+    Object.assign(form, {
+      name: 'static-site',
+      type: 'tcp',
+      localIP: '10.1.1.1',
+      localPort: 8080,
+      pluginType: 'static_file',
+      pluginConfig: { localPath: '/srv/www', stripPrefix: '/files' },
+    })
+
+    expect(formToStoreProxy(form).tcp).toEqual({
+      plugin: {
+        type: 'static_file',
+        localPath: '/srv/www',
+        stripPrefix: '/files',
+      },
+    })
+  })
+
+  it('serializes bandwidthLimitMode, loadBalancer, healthCheck, annotations, and remotePort 0', () => {
+    const form = createDefaultProxyForm()
+    Object.assign(form, {
+      name: 'lb-api',
+      type: 'tcp',
+      localPort: 0,
+      remotePort: 0,
+      bandwidthLimit: '1MB',
+      bandwidthLimitMode: 'server',
+      loadBalancerGroup: 'pool-a',
+      loadBalancerGroupKey: 'secret',
+      healthCheckType: 'http',
+      healthCheckTimeoutSeconds: 3,
+      healthCheckMaxFailed: 2,
+      healthCheckIntervalSeconds: 10,
+      healthCheckPath: '/healthz',
+      healthCheckHTTPHeaders: [{ name: 'Host', value: 'api.local' }],
+      annotations: [{ key: 'tier', value: 'edge' }],
+    })
+
+    expect(formToStoreProxy(form).tcp).toEqual({
+      localPort: 0,
+      remotePort: 0,
+      transport: {
+        bandwidthLimit: '1MB',
+        bandwidthLimitMode: 'server',
+      },
+      loadBalancer: {
+        group: 'pool-a',
+        groupKey: 'secret',
+      },
+      healthCheck: {
+        type: 'http',
+        timeoutSeconds: 3,
+        maxFailed: 2,
+        intervalSeconds: 10,
+        path: '/healthz',
+        httpHeaders: [{ name: 'Host', value: 'api.local' }],
+      },
+      annotations: { tier: 'edge' },
+    })
+  })
+
+  it('serializes http headers, tcpmux multiplexer, and xtcp/stcp/sudp secure fields', () => {
+    const httpForm = createDefaultProxyForm()
+    Object.assign(httpForm, {
+      name: 'http-hdrs',
+      type: 'http',
+      localPort: 80,
+      customDomains: ['a.example.com'],
+      httpUser: 'admin',
+      httpPassword: 'pw',
+      hostHeaderRewrite: 'backend.local',
+      routeByHTTPUser: 'u1',
+      requestHeaders: [{ key: 'X-Req', value: '1' }],
+      responseHeaders: [{ key: 'X-Res', value: '2' }],
+    })
+    expect(formToStoreProxy(httpForm).http).toMatchObject({
+      httpUser: 'admin',
+      httpPassword: 'pw',
+      hostHeaderRewrite: 'backend.local',
+      routeByHTTPUser: 'u1',
+      requestHeaders: { set: { 'X-Req': '1' } },
+      responseHeaders: { set: { 'X-Res': '2' } },
+    })
+
+    const muxForm = createDefaultProxyForm()
+    Object.assign(muxForm, {
+      name: 'mux-default',
+      type: 'tcpmux',
+      localPort: 8000,
+      customDomains: ['mux.example.com'],
+      multiplexer: 'httpconnect',
+    })
+    expect(formToStoreProxy(muxForm).tcpmux?.multiplexer).toBeUndefined()
+
+    muxForm.multiplexer = 'custom-mux'
+    expect(formToStoreProxy(muxForm).tcpmux?.multiplexer).toBe('custom-mux')
+
+    const xtcpForm = createDefaultProxyForm()
+    Object.assign(xtcpForm, {
+      name: 'p2p',
+      type: 'xtcp',
+      localPort: 2222,
+      secretKey: 'sec',
+      allowUsers: ['*', ''],
+      natTraversalDisableAssistedAddrs: true,
+    })
+    expect(formToStoreProxy(xtcpForm).xtcp).toEqual({
+      localPort: 2222,
+      secretKey: 'sec',
+      allowUsers: ['*'],
+      natTraversal: { disableAssistedAddrs: true },
+    })
+  })
+
+  it('storeProxyToForm preserves input plugin object, supports legacy proxyProtocolVersion, and normalizes scalars', () => {
+    const inputPlugin = { type: 'http_proxy', httpUser: 'alice' }
+    const form = storeProxyToForm({
+      name: 'legacy-http',
+      type: 'http',
+      http: {
+        plugin: inputPlugin,
+        transport: { proxyProtocolVersion: 'v2' },
+        customDomains: 'single.example.com' as unknown as string[],
+        locations: '/v1' as unknown as string[],
+        requestHeaders: { set: { 'X-Env': 42 as unknown as string } },
+      },
+    })
+
+    expect(inputPlugin).toEqual({ type: 'http_proxy', httpUser: 'alice' })
+    expect(form.pluginType).toBe('http_proxy')
+    expect(form.pluginConfig).toEqual({ httpUser: 'alice' })
+    expect(form.proxyProtocolVersion).toBe('v2')
+    expect(form.customDomains).toEqual(['single.example.com'])
+    expect(form.locations).toEqual(['/v1'])
+    expect(form.requestHeaders).toEqual([{ key: 'X-Env', value: '42' }])
+
+    const stcpForm = storeProxyToForm({
+      name: 'secret',
+      type: 'stcp',
+      stcp: {
+        allowUsers: 'bob' as unknown as string[],
+      },
+    })
+    expect(stcpForm.allowUsers).toEqual(['bob'])
+  })
+
+  it('round-trips visitors via formToStoreVisitor and storeVisitorToForm including xtcp 0 values and sudp plugin ignore', () => {
+    const xtcpForm = createDefaultVisitorForm()
+    Object.assign(xtcpForm, {
+      name: 'xtcp-vis',
+      type: 'xtcp',
+      enabled: false,
+      useEncryption: true,
+      useCompression: true,
+      secretKey: 's3cr3t',
+      serverUser: 'owner',
+      serverName: 'target',
+      bindAddr: '0.0.0.0',
+      bindPort: -1,
+      pluginType: 'virtual_net',
+      pluginDestinationIP: '10.8.0.2',
+      protocol: 'kcp',
+      keepTunnelOpen: true,
+      maxRetriesAnHour: 0,
+      minRetryInterval: 0,
+      fallbackTo: 'backup-vis',
+      fallbackTimeoutMs: 0,
+      natTraversalDisableAssistedAddrs: true,
+    })
+
+    const stored = formToStoreVisitor(xtcpForm)
+    expect(stored.xtcp).toEqual({
+      enabled: false,
+      transport: { useEncryption: true, useCompression: true },
+      secretKey: 's3cr3t',
+      serverUser: 'owner',
+      serverName: 'target',
+      bindAddr: '0.0.0.0',
+      bindPort: -1,
+      plugin: { type: 'virtual_net', destinationIP: '10.8.0.2' },
+      protocol: 'kcp',
+      keepTunnelOpen: true,
+      maxRetriesAnHour: 0,
+      minRetryInterval: 0,
+      fallbackTo: 'backup-vis',
+      fallbackTimeoutMs: 0,
+      natTraversal: { disableAssistedAddrs: true },
+    })
+
+    const roundTripped = storeVisitorToForm(stored)
+    expect(roundTripped).toMatchObject({
+      name: 'xtcp-vis',
+      type: 'xtcp',
+      enabled: false,
+      useEncryption: true,
+      useCompression: true,
+      secretKey: 's3cr3t',
+      serverUser: 'owner',
+      serverName: 'target',
+      bindAddr: '0.0.0.0',
+      bindPort: -1,
+      pluginType: 'virtual_net',
+      pluginDestinationIP: '10.8.0.2',
+      protocol: 'kcp',
+      keepTunnelOpen: true,
+      maxRetriesAnHour: 0,
+      minRetryInterval: 0,
+      fallbackTo: 'backup-vis',
+      fallbackTimeoutMs: 0,
+      natTraversalDisableAssistedAddrs: true,
+    })
+
+    const sudpForm = storeVisitorToForm({
+      name: 'sudp-vis',
+      type: 'sudp',
+      sudp: {
+        bindPort: 6000,
+        plugin: { type: 'virtual_net', destinationIP: '10.8.0.3' },
+      },
+    })
+    expect(sudpForm.bindAddr).toBe('127.0.0.1')
+    expect(sudpForm.pluginType).toBe('')
+    expect(sudpForm.pluginDestinationIP).toBe('')
   })
 })
