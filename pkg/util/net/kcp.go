@@ -150,7 +150,7 @@ func NewKCPConnFromUDP(conn *net.UDPConn, connected bool, raddr string) (net.Con
 	if connected {
 		pConn = &ConnectedUDPConn{conn}
 	}
-	kcpConn, err := kcp.NewConn3(1, udpAddr, nil, 10, 3, pConn)
+	kcpConn, err := kcp.NewConn4(1, udpAddr, nil, 10, 3, false, pConn)
 	if err != nil {
 		return nil, err
 	}
