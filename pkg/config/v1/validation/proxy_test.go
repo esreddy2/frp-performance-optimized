@@ -15,6 +15,7 @@
 package validation
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -478,22 +479,78 @@ func TestProxyBaseConfigCompletePreservesProxyProtocolModeForValidation(t *testi
 }
 
 func TestValidateAnnotationsQualifiedName(t *testing.T) {
+	prefix253 := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+	require.Len(t, prefix253, 253)
+	prefix254 := prefix253 + "x"
+	require.Len(t, prefix254, 254)
+	name63 := strings.Repeat("n", 63)
+	name64 := strings.Repeat("n", 64)
+
 	require.NoError(t, ValidateAnnotations(map[string]string{
 		"frp.e2e.test/foo":       "value1",
 		"app.kubernetes.io/name": "value2",
+		"example.com/" + name63:  "max-name",
+		prefix253 + "/k":         "max-prefix",
 	}))
 	// The call site lowercases keys before validation.
 	require.NoError(t, ValidateAnnotations(map[string]string{"Example.COM/MyName": "value"}))
 
-	err := ValidateAnnotations(map[string]string{"bad key": "value"})
-	require.ErrorContains(t, err, "annotation key bad key is invalid: name part must consist of alphanumeric characters")
+	invalidCases := []struct {
+		name      string
+		key       string
+		errSubstr string
+	}{
+		{"space in name", "bad key", "name part must consist of alphanumeric characters"},
+		{"empty name", "example.com/", "name part must be non-empty"},
+		{"empty prefix", "/key", "prefix part must be non-empty"},
+		{"multiple slashes", "a/b/c", "a qualified name must consist of alphanumeric characters"},
+		{"leading hyphen prefix", "-bad.com/k", "prefix part a lowercase RFC 1123 subdomain must consist of"},
+		{"trailing hyphen prefix", "bad-.com/k", "prefix part a lowercase RFC 1123 subdomain must consist of"},
+		{"name 64 chars", name64, "name part must be no more than 63 characters"},
+		{"prefix 254 chars", prefix254 + "/k", "prefix part must be no more than 253 characters"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			err := ValidateAnnotations(map[string]string{tc.key: "value"})
+			require.ErrorContains(t, err, fmt.Sprintf("annotation key %s is invalid", tc.key))
+			require.ErrorContains(t, err, tc.errSubstr)
+		})
+	}
 
-	err = ValidateAnnotations(map[string]string{"example.com/": "value"})
-	require.ErrorContains(t, err, "name part must be non-empty")
+	// Multiple invalid keys must aggregate errors rather than failing fast on the first key.
+	multiErr := ValidateAnnotations(map[string]string{
+		"bad key":      "v1",
+		"example.com/": "v2",
+	})
+	require.ErrorContains(t, multiErr, "annotation key bad key is invalid")
+	require.ErrorContains(t, multiErr, "annotation key example.com/ is invalid")
 
-	// Oversized annotations (> 256 KB) must be rejected
-	err = ValidateAnnotations(map[string]string{"valid.key": strings.Repeat("a", TotalAnnotationSizeLimitB+1)})
+	// Exact TotalAnnotationSizeLimitB (key len + value len) must pass; +1 byte must fail.
+	require.NoError(t, ValidateAnnotations(map[string]string{"k": strings.Repeat("a", TotalAnnotationSizeLimitB-1)}))
+	err := ValidateAnnotations(map[string]string{"k": strings.Repeat("a", TotalAnnotationSizeLimitB)})
 	require.ErrorContains(t, err, "annotations size")
+
+	// ValidateProxyConfigurerForServer enforces annotation validation.
+	svr := &v1.ServerConfig{}
+	validProxy := &v1.TCPProxyConfig{
+		ProxyBaseConfig: v1.ProxyBaseConfig{
+			Name:        "valid-server-proxy",
+			Type:        "tcp",
+			Annotations: map[string]string{"Example.COM/MyName": "ok", prefix253 + "/" + name63: "ok"},
+		},
+	}
+	require.NoError(t, ValidateProxyConfigurerForServer(validProxy, svr))
+
+	invalidProxy := &v1.TCPProxyConfig{
+		ProxyBaseConfig: v1.ProxyBaseConfig{
+			Name:        "invalid-server-proxy",
+			Type:        "tcp",
+			Annotations: map[string]string{"bad key": "v", "example.com/": "v"},
+		},
+	}
+	svrErr := ValidateProxyConfigurerForServer(invalidProxy, svr)
+	require.ErrorContains(t, svrErr, "annotation key bad key is invalid")
+	require.ErrorContains(t, svrErr, "annotation key example.com/ is invalid")
 }
 
 type fakeProxyConfigurer struct {

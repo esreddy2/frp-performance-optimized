@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/config/v1/validation"
 )
 
 const tomlServerContent = `
@@ -759,4 +760,710 @@ remotePort = 9082
 	names := []string{proxies[0].GetBaseConfig().Name, proxies[1].GetBaseConfig().Name}
 	require.Contains(names, "proxy-g1")
 	require.Contains(names, "proxy-g2")
+}
+
+func TestLoadConfigureYAMLAndJSONParity(t *testing.T) {
+	t.Run("server_config_parity", func(t *testing.T) {
+		require := require.New(t)
+
+		yamlCfg := `
+bindAddr: 127.0.0.1
+bindPort: 7000
+kcpBindPort: 7001
+quicBindPort: 7002
+subDomainHost: example.com
+custom404Page: /var/www/404.html
+detailedErrorsToClient: true
+maxPortsPerClient: 10
+userConnTimeout: 15
+udpPacketSize: 1400
+natholeAnalysisDataReserveHours: 48
+auth:
+  method: token
+  additionalScopes:
+  - HeartBeats
+  - NewWorkConns
+  token: secret-token
+webServer:
+  addr: 127.0.0.1
+  port: 7500
+  user: admin
+  password: secret
+  pprofEnable: true
+metricsServer:
+  addr: 127.0.0.1
+  port: 7501
+  user: metrics
+  password: secret
+transport:
+  tcpMux: true
+  tcpMuxKeepaliveInterval: 25
+  tcpKeepalive: 60
+  maxPoolCount: 8
+  quic:
+    keepalivePeriod: 12
+    maxIdleTimeout: 45
+    maxIncomingStreams: 500
+    enableDatagrams: false
+    enable0Rtt: true
+  tls:
+    force: true
+    certFile: /etc/frp/server.crt
+    keyFile: /etc/frp/server.key
+    trustedCaFile: /etc/frp/ca.crt
+allowPorts:
+- single: 6000
+- start: 7000
+  end: 7010
+httpPlugins:
+- name: auth-hook
+  addr: 127.0.0.1:9000
+  path: /handler
+  ops:
+  - Login
+  - NewProxy
+  tlsVerify: false
+`
+		jsonCfg := `{
+  "bindAddr": "127.0.0.1",
+  "bindPort": 7000,
+  "kcpBindPort": 7001,
+  "quicBindPort": 7002,
+  "subDomainHost": "example.com",
+  "custom404Page": "/var/www/404.html",
+  "detailedErrorsToClient": true,
+  "maxPortsPerClient": 10,
+  "userConnTimeout": 15,
+  "udpPacketSize": 1400,
+  "natholeAnalysisDataReserveHours": 48,
+  "auth": {
+    "method": "token",
+    "additionalScopes": ["HeartBeats", "NewWorkConns"],
+    "token": "secret-token"
+  },
+  "webServer": {
+    "addr": "127.0.0.1",
+    "port": 7500,
+    "user": "admin",
+    "password": "secret",
+    "pprofEnable": true
+  },
+  "metricsServer": {
+    "addr": "127.0.0.1",
+    "port": 7501,
+    "user": "metrics",
+    "password": "secret"
+  },
+  "transport": {
+    "tcpMux": true,
+    "tcpMuxKeepaliveInterval": 25,
+    "tcpKeepalive": 60,
+    "maxPoolCount": 8,
+    "quic": {
+      "keepalivePeriod": 12,
+      "maxIdleTimeout": 45,
+      "maxIncomingStreams": 500,
+      "enableDatagrams": false,
+      "enable0Rtt": true
+    },
+    "tls": {
+      "force": true,
+      "certFile": "/etc/frp/server.crt",
+      "keyFile": "/etc/frp/server.key",
+      "trustedCaFile": "/etc/frp/ca.crt"
+    }
+  },
+  "allowPorts": [
+    {"single": 6000},
+    {"start": 7000, "end": 7010}
+  ],
+  "httpPlugins": [
+    {
+      "name": "auth-hook",
+      "addr": "127.0.0.1:9000",
+      "path": "/handler",
+      "ops": ["Login", "NewProxy"],
+      "tlsVerify": false
+    }
+  ]
+}`
+
+		var yamlSvr, jsonSvr v1.ServerConfig
+		require.NoError(LoadConfigure([]byte(yamlCfg), &yamlSvr, true, "yaml"))
+		require.NoError(LoadConfigure([]byte(jsonCfg), &jsonSvr, true, "json"))
+
+		yamlRaw, err := json.Marshal(yamlSvr)
+		require.NoError(err)
+		jsonRaw, err := json.Marshal(jsonSvr)
+		require.NoError(err)
+		require.JSONEq(string(jsonRaw), string(yamlRaw))
+		require.Equal(yamlRaw, jsonRaw)
+
+		require.NoError(yamlSvr.Complete())
+		require.NoError(jsonSvr.Complete())
+
+		yamlCompleted, err := json.Marshal(yamlSvr)
+		require.NoError(err)
+		jsonCompleted, err := json.Marshal(jsonSvr)
+		require.NoError(err)
+		require.Equal(yamlCompleted, jsonCompleted)
+	})
+
+	t.Run("client_config_parity", func(t *testing.T) {
+		require := require.New(t)
+
+		yamlCfg := `
+auth:
+  method: token
+  token: client-secret
+user: alice
+serverAddr: 127.0.0.1
+serverPort: 7000
+loginFailExit: false
+start:
+- web-http
+- uds-tcp
+- udp-stream
+featureGates:
+  VirtualNet: true
+metadatas:
+  env: staging
+  region: us-east
+transport:
+  protocol: quic
+  quic:
+    keepalivePeriod: 10
+    maxIdleTimeout: 30
+    enable0Rtt: true
+  tls:
+    useSystemCa: true
+    serverName: frp.example.com
+proxies:
+- name: uds-tcp
+  type: tcp
+  remotePort: 6001
+  plugin:
+    type: unix_domain_socket
+    unixPath: /tmp/app.sock
+- name: web-http
+  type: http
+  localIP: 127.0.0.1
+  localPort: 8080
+  customDomains:
+  - app.example.com
+  annotations:
+    app.kubernetes.io/name: web
+    frp.e2e.test/tier: frontend
+- name: udp-stream
+  type: udp
+  localPort: 9000
+  remotePort: 9001
+  transport:
+    bandwidthLimit: 2MB
+    bandwidthLimitMode: server
+visitors:
+- name: vnet-xtcp
+  type: xtcp
+  serverName: peer-node
+  secretKey: xtcp-secret
+  bindPort: 9100
+  plugin:
+    type: virtual_net
+    destinationIP: 10.0.0.2
+`
+		jsonCfg := `{
+  "auth": {
+    "method": "token",
+    "token": "client-secret"
+  },
+  "user": "alice",
+  "serverAddr": "127.0.0.1",
+  "serverPort": 7000,
+  "loginFailExit": false,
+  "start": ["web-http", "uds-tcp", "udp-stream"],
+  "featureGates": {
+    "VirtualNet": true
+  },
+  "metadatas": {
+    "env": "staging",
+    "region": "us-east"
+  },
+  "transport": {
+    "protocol": "quic",
+    "quic": {
+      "keepalivePeriod": 10,
+      "maxIdleTimeout": 30,
+      "enable0Rtt": true
+    },
+    "tls": {
+      "useSystemCa": true,
+      "serverName": "frp.example.com"
+    }
+  },
+  "proxies": [
+    {
+      "name": "uds-tcp",
+      "type": "tcp",
+      "remotePort": 6001,
+      "plugin": {
+        "type": "unix_domain_socket",
+        "unixPath": "/tmp/app.sock"
+      }
+    },
+    {
+      "name": "web-http",
+      "type": "http",
+      "localIP": "127.0.0.1",
+      "localPort": 8080,
+      "customDomains": ["app.example.com"],
+      "annotations": {
+        "app.kubernetes.io/name": "web",
+        "frp.e2e.test/tier": "frontend"
+      }
+    },
+    {
+      "name": "udp-stream",
+      "type": "udp",
+      "localPort": 9000,
+      "remotePort": 9001,
+      "transport": {
+        "bandwidthLimit": "2MB",
+        "bandwidthLimitMode": "server"
+      }
+    }
+  ],
+  "visitors": [
+    {
+      "name": "vnet-xtcp",
+      "type": "xtcp",
+      "serverName": "peer-node",
+      "secretKey": "xtcp-secret",
+      "bindPort": 9100,
+      "plugin": {
+        "type": "virtual_net",
+        "destinationIP": "10.0.0.2"
+      }
+    }
+  ]
+}`
+
+		var yamlCli, jsonCli v1.ClientConfig
+		require.NoError(LoadConfigure([]byte(yamlCfg), &yamlCli, true, "yaml"))
+		require.NoError(LoadConfigure([]byte(jsonCfg), &jsonCli, true, "json"))
+
+		yamlRaw, err := json.Marshal(yamlCli)
+		require.NoError(err)
+		jsonRaw, err := json.Marshal(jsonCli)
+		require.NoError(err)
+		require.Equal(yamlRaw, jsonRaw)
+
+		require.NoError(yamlCli.Complete())
+		require.NoError(jsonCli.Complete())
+		for i := range yamlCli.Proxies {
+			yamlCli.Proxies[i].Complete()
+			jsonCli.Proxies[i].Complete()
+		}
+		for i := range yamlCli.Visitors {
+			yamlCli.Visitors[i].Complete()
+			jsonCli.Visitors[i].Complete()
+		}
+
+		yamlCompleted, err := json.Marshal(yamlCli)
+		require.NoError(err)
+		jsonCompleted, err := json.Marshal(jsonCli)
+		require.NoError(err)
+		require.Equal(yamlCompleted, jsonCompleted)
+	})
+}
+
+func TestLoadConfigureYAMLAndJSONStrictUnknownFields(t *testing.T) {
+	serverCases := []struct {
+		name      string
+		yamlBody  string
+		jsonBody  string
+		errSubstr string
+	}{
+		{
+			name:      "top_level_unknown",
+			yamlBody:  "bindAddr: 127.0.0.1\nunknownTop: true\n",
+			jsonBody:  `{"bindAddr":"127.0.0.1","unknownTop":true}`,
+			errSubstr: "unknownTop",
+		},
+		{
+			name:      "transport_unknown",
+			yamlBody:  "bindPort: 7000\ntransport:\n  unknownTransport: 123\n",
+			jsonBody:  `{"bindPort":7000,"transport":{"unknownTransport":123}}`,
+			errSubstr: "unknownTransport",
+		},
+		{
+			name:      "webServer_unknown",
+			yamlBody:  "webServer:\n  port: 7500\n  unknownWeb: x\n",
+			jsonBody:  `{"webServer":{"port":7500,"unknownWeb":"x"}}`,
+			errSubstr: "unknownWeb",
+		},
+		{
+			name:      "metricsServer_unknown",
+			yamlBody:  "metricsServer:\n  port: 7501\n  unknownMetrics: x\n",
+			jsonBody:  `{"metricsServer":{"port":7501,"unknownMetrics":"x"}}`,
+			errSubstr: "unknownMetrics",
+		},
+		{
+			name:      "httpPlugins_unknown",
+			yamlBody:  "httpPlugins:\n- name: p1\n  addr: 127.0.0.1:9000\n  path: /h\n  ops: [Login]\n  unknownPlugin: 1\n",
+			jsonBody:  `{"httpPlugins":[{"name":"p1","addr":"127.0.0.1:9000","path":"/h","ops":["Login"],"unknownPlugin":1}]}`,
+			errSubstr: "unknownPlugin",
+		},
+	}
+
+	for _, tc := range serverCases {
+		for _, format := range []struct {
+			name string
+			body string
+		}{
+			{"yaml", tc.yamlBody},
+			{"json", tc.jsonBody},
+		} {
+			t.Run("server/"+tc.name+"/"+format.name, func(t *testing.T) {
+				var nonStrictCfg v1.ServerConfig
+				require.NoError(t, LoadConfigure([]byte(format.body), &nonStrictCfg, false, format.name))
+
+				var strictCfg v1.ServerConfig
+				err := LoadConfigure([]byte(format.body), &strictCfg, true, format.name)
+				require.ErrorContains(t, err, tc.errSubstr)
+			})
+		}
+	}
+
+	clientCases := []struct {
+		name      string
+		yamlBody  string
+		jsonBody  string
+		errSubstr string
+	}{
+		{
+			name:      "top_level_unknown",
+			yamlBody:  "serverPort: 7000\nunknownTop: true\n",
+			jsonBody:  `{"serverPort":7000,"unknownTop":true}`,
+			errSubstr: "unknownTop",
+		},
+		{
+			name:      "transport_unknown",
+			yamlBody:  "serverPort: 7000\ntransport:\n  unknownTransport: 1\n",
+			jsonBody:  `{"serverPort":7000,"transport":{"unknownTransport":1}}`,
+			errSubstr: "unknownTransport",
+		},
+		{
+			name:      "transport_tls_unknown",
+			yamlBody:  "serverPort: 7000\ntransport:\n  tls:\n    unknownTLS: true\n",
+			jsonBody:  `{"serverPort":7000,"transport":{"tls":{"unknownTLS":true}}}`,
+			errSubstr: "unknownTLS",
+		},
+		{
+			name:      "proxy_unknown",
+			yamlBody:  "serverPort: 7000\nproxies:\n- name: p1\n  type: tcp\n  localPort: 22\n  unknownProxy: 1\n",
+			jsonBody:  `{"serverPort":7000,"proxies":[{"name":"p1","type":"tcp","localPort":22,"unknownProxy":1}]}`,
+			errSubstr: "unknownProxy",
+		},
+		{
+			name:      "proxy_plugin_unknown",
+			yamlBody:  "serverPort: 7000\nproxies:\n- name: p1\n  type: tcp\n  plugin:\n    type: unix_domain_socket\n    unixPath: /tmp/s\n    unknownProxyPlugin: 1\n",
+			jsonBody:  `{"serverPort":7000,"proxies":[{"name":"p1","type":"tcp","plugin":{"type":"unix_domain_socket","unixPath":"/tmp/s","unknownProxyPlugin":1}}]}`,
+			errSubstr: "unknownProxyPlugin",
+		},
+		{
+			name:      "visitor_unknown",
+			yamlBody:  "serverPort: 7000\nvisitors:\n- name: v1\n  type: stcp\n  serverName: s1\n  bindPort: 9000\n  unknownVisitor: 1\n",
+			jsonBody:  `{"serverPort":7000,"visitors":[{"name":"v1","type":"stcp","serverName":"s1","bindPort":9000,"unknownVisitor":1}]}`,
+			errSubstr: "unknownVisitor",
+		},
+		{
+			name: "visitor_plugin_unknown",
+			yamlBody: "serverPort: 7000\nvisitors:\n- name: v1\n  type: xtcp\n  serverName: s1\n  bindPort: 9000\n" +
+				"  plugin:\n    type: virtual_net\n    destinationIP: 10.0.0.2\n    unknownVisitorPlugin: 1\n",
+			jsonBody: `{"serverPort":7000,"visitors":[{"name":"v1","type":"xtcp","serverName":"s1","bindPort":9000,` +
+				`"plugin":{"type":"virtual_net","destinationIP":"10.0.0.2","unknownVisitorPlugin":1}}]}`,
+			errSubstr: "unknownVisitorPlugin",
+		},
+	}
+
+	for _, tc := range clientCases {
+		for _, format := range []struct {
+			name string
+			body string
+		}{
+			{"yaml", tc.yamlBody},
+			{"json", tc.jsonBody},
+		} {
+			t.Run("client/"+tc.name+"/"+format.name, func(t *testing.T) {
+				var nonStrictCfg v1.ClientConfig
+				require.NoError(t, LoadConfigure([]byte(format.body), &nonStrictCfg, false, format.name))
+
+				var strictCfg v1.ClientConfig
+				err := LoadConfigure([]byte(format.body), &strictCfg, true, format.name)
+				require.ErrorContains(t, err, tc.errSubstr)
+			})
+		}
+	}
+}
+
+func TestYAMLDotFieldsAndMergeStrictParity(t *testing.T) {
+	t.Run("unknown_field_via_yaml_merge_anchor_rejected_in_strict", func(t *testing.T) {
+		yamlWithUnknownAnchor := `
+serverPort: 7000
+.common: &common
+  type: tcp
+  localPort: 22
+  bogusMergedField: oops
+proxies:
+- name: ssh
+  <<: *common
+`
+		var nonStrict v1.ClientConfig
+		require.NoError(t, LoadConfigure([]byte(yamlWithUnknownAnchor), &nonStrict, false, "yaml"))
+		require.Len(t, nonStrict.Proxies, 1)
+
+		var strict v1.ClientConfig
+		err := LoadConfigure([]byte(yamlWithUnknownAnchor), &strict, true, "yaml")
+		require.ErrorContains(t, err, "bogusMergedField")
+	})
+
+	t.Run("unknown_visitor_field_via_yaml_merge_anchor_rejected_in_strict", func(t *testing.T) {
+		yamlVisitorAnchor := `
+serverPort: 7000
+.vcommon: &vcommon
+  type: stcp
+  serverName: srv
+  bogusVisitorMerged: 42
+visitors:
+- name: v1
+  bindPort: 9001
+  <<: *vcommon
+`
+		var nonStrict v1.ClientConfig
+		require.NoError(t, LoadConfigure([]byte(yamlVisitorAnchor), &nonStrict, false, "yaml"))
+
+		var strict v1.ClientConfig
+		err := LoadConfigure([]byte(yamlVisitorAnchor), &strict, true, "yaml")
+		require.ErrorContains(t, err, "bogusVisitorMerged")
+	})
+
+	t.Run("nested_dot_keys_in_map_vs_struct", func(t *testing.T) {
+		validDotInMap := `
+serverPort: 7000
+metadatas:
+  .meta: keep
+`
+		var cfg v1.ClientConfig
+		require.NoError(t, LoadConfigure([]byte(validDotInMap), &cfg, true, "yaml"))
+		require.Equal(t, "keep", cfg.Metadatas[".meta"])
+
+		invalidDotInStruct := `
+serverPort: 7000
+transport:
+  .extra: 1
+`
+		var badCfg v1.ClientConfig
+		err := LoadConfigure([]byte(invalidDotInStruct), &badCfg, true, "yaml")
+		require.ErrorContains(t, err, ".extra")
+	})
+
+	t.Run("load_configure_from_file_yaml_yml_json_template_parity", func(t *testing.T) {
+		t.Setenv("FRP_TEST_PARITY_ADDR", "10.20.30.40")
+		dir := t.TempDir()
+
+		yamlBody := "serverAddr: {{ .Envs.FRP_TEST_PARITY_ADDR }}\nserverPort: 7000\n"
+		jsonBody := `{"serverAddr":"{{ .Envs.FRP_TEST_PARITY_ADDR }}","serverPort":7000}`
+
+		files := []struct {
+			filename string
+			content  string
+		}{
+			{"frpc.yaml", yamlBody},
+			{"frpc.yml", yamlBody},
+			{"frpc.json", jsonBody},
+		}
+
+		var baseline []byte
+		for i, f := range files {
+			path := filepath.Join(dir, f.filename)
+			require.NoError(t, os.WriteFile(path, []byte(f.content), 0o600))
+
+			var cfg v1.ClientConfig
+			require.NoError(t, LoadConfigureFromFile(path, &cfg, true))
+			require.Equal(t, "10.20.30.40", cfg.ServerAddr)
+			require.Equal(t, 7000, cfg.ServerPort)
+
+			encoded, err := json.Marshal(cfg)
+			require.NoError(t, err)
+			if i == 0 {
+				baseline = encoded
+			} else {
+				require.Equal(t, baseline, encoded)
+			}
+		}
+	})
+}
+
+func TestYAMLScalarAndQuotingParity(t *testing.T) {
+	t.Run("server_scalars_and_allowPorts", func(t *testing.T) {
+		yamlCfg := `
+bindPort: 7000
+custom404Page: "0123"
+detailedErrorsToClient: false
+allowPorts:
+- single: 6000
+- start: 6100
+  end: 6105
+`
+		jsonCfg := `{
+  "bindPort": 7000,
+  "custom404Page": "0123",
+  "detailedErrorsToClient": false,
+  "allowPorts": [
+    {"single": 6000},
+    {"start": 6100, "end": 6105}
+  ]
+}`
+		var ySvr, jSvr v1.ServerConfig
+		require.NoError(t, LoadConfigure([]byte(yamlCfg), &ySvr, true, "yaml"))
+		require.NoError(t, LoadConfigure([]byte(jsonCfg), &jSvr, true, "json"))
+
+		yBytes, err := json.Marshal(ySvr)
+		require.NoError(t, err)
+		jBytes, err := json.Marshal(jSvr)
+		require.NoError(t, err)
+		require.Equal(t, jBytes, yBytes)
+		require.Equal(t, "0123", ySvr.Custom404Page)
+		require.NotNil(t, ySvr.DetailedErrorsToClient)
+		require.False(t, *ySvr.DetailedErrorsToClient)
+	})
+
+	t.Run("client_scalars_booleans_and_empty_annotations", func(t *testing.T) {
+		yamlCfg := `
+serverPort: 7000
+transport:
+  quic:
+    enable0Rtt: false
+  tls:
+    useSystemCa: true
+proxies:
+- name: p-empty-map
+  type: tcp
+  localPort: 22
+  transport:
+    bandwidthLimit: 2MB
+  annotations: {}
+- name: p-null-map
+  type: tcp
+  localPort: 23
+  annotations: null
+`
+		jsonCfg := `{
+  "serverPort": 7000,
+  "transport": {
+    "quic": {"enable0Rtt": false},
+    "tls": {"useSystemCa": true}
+  },
+  "proxies": [
+    {
+      "name": "p-empty-map",
+      "type": "tcp",
+      "localPort": 22,
+      "transport": {"bandwidthLimit": "2MB"},
+      "annotations": {}
+    },
+    {
+      "name": "p-null-map",
+      "type": "tcp",
+      "localPort": 23,
+      "annotations": null
+    }
+  ]
+}`
+		var yCli, jCli v1.ClientConfig
+		require.NoError(t, LoadConfigure([]byte(yamlCfg), &yCli, true, "yaml"))
+		require.NoError(t, LoadConfigure([]byte(jsonCfg), &jCli, true, "json"))
+
+		yBytes, err := json.Marshal(yCli)
+		require.NoError(t, err)
+		jBytes, err := json.Marshal(jCli)
+		require.NoError(t, err)
+		require.Equal(t, jBytes, yBytes)
+	})
+}
+
+func TestLoadConfigureYAMLAndJSONAnnotationQualifiedNames(t *testing.T) {
+	prefix253 := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+	require.Len(t, prefix253, 253)
+	prefix254 := prefix253 + "x"
+	require.Len(t, prefix254, 254)
+	name63 := strings.Repeat("n", 63)
+	name64 := strings.Repeat("n", 64)
+
+	validKeys := []string{
+		"Example.COM/MyName",
+		"app.kubernetes.io/name",
+		"example.com/" + name63,
+		prefix253 + "/k",
+	}
+
+	for _, key := range validKeys {
+		t.Run("valid/"+key, func(t *testing.T) {
+			yamlCfg := fmt.Sprintf("serverPort: 7000\nproxies:\n- name: p1\n  type: tcp\n  localPort: 22\n  annotations:\n    %q: ok\n", key)
+			jsonCfg := fmt.Sprintf(`{"serverPort":7000,"proxies":[{"name":"p1","type":"tcp","localPort":22,"annotations":{%q:"ok"}}]}`, key)
+
+			svr := &v1.ServerConfig{}
+			for _, f := range []struct {
+				ext string
+				raw string
+			}{{"yaml", yamlCfg}, {"json", jsonCfg}} {
+				var cli v1.ClientConfig
+				require.NoError(t, LoadConfigure([]byte(f.raw), &cli, true, f.ext))
+				require.Len(t, cli.Proxies, 1)
+				cli.Proxies[0].Complete()
+				require.NoError(t, validation.ValidateProxyConfigurerForClient(cli.Proxies[0].ProxyConfigurer, ""))
+				require.NoError(t, validation.ValidateProxyConfigurerForServer(cli.Proxies[0].ProxyConfigurer, svr))
+			}
+		})
+	}
+
+	invalidKeys := []string{
+		"bad key",
+		"example.com/",
+		"/key",
+		"a/b/c",
+		"-bad.com/k",
+		name64,
+		prefix254 + "/k",
+	}
+
+	for _, key := range invalidKeys {
+		t.Run("invalid/"+key, func(t *testing.T) {
+			yamlCfg := fmt.Sprintf("serverPort: 7000\nproxies:\n- name: p1\n  type: tcp\n  localPort: 22\n  annotations:\n    %q: bad\n", key)
+			jsonCfg := fmt.Sprintf(`{"serverPort":7000,"proxies":[{"name":"p1","type":"tcp","localPort":22,"annotations":{%q:"bad"}}]}`, key)
+
+			svr := &v1.ServerConfig{}
+			var yamlClientErr, jsonClientErr, yamlServerErr, jsonServerErr error
+
+			var yCli, jCli v1.ClientConfig
+			require.NoError(t, LoadConfigure([]byte(yamlCfg), &yCli, true, "yaml"))
+			require.NoError(t, LoadConfigure([]byte(jsonCfg), &jCli, true, "json"))
+
+			yCli.Proxies[0].Complete()
+			jCli.Proxies[0].Complete()
+
+			yamlClientErr = validation.ValidateProxyConfigurerForClient(yCli.Proxies[0].ProxyConfigurer, "")
+			jsonClientErr = validation.ValidateProxyConfigurerForClient(jCli.Proxies[0].ProxyConfigurer, "")
+			yamlServerErr = validation.ValidateProxyConfigurerForServer(yCli.Proxies[0].ProxyConfigurer, svr)
+			jsonServerErr = validation.ValidateProxyConfigurerForServer(jCli.Proxies[0].ProxyConfigurer, svr)
+
+			wantPrefix := fmt.Sprintf("annotation key %s is invalid", key)
+			require.ErrorContains(t, yamlClientErr, wantPrefix)
+			require.ErrorContains(t, jsonClientErr, wantPrefix)
+			require.ErrorContains(t, yamlServerErr, wantPrefix)
+			require.ErrorContains(t, jsonServerErr, wantPrefix)
+			require.Equal(t, yamlClientErr.Error(), jsonClientErr.Error())
+			require.Equal(t, yamlServerErr.Error(), jsonServerErr.Error())
+		})
+	}
 }
