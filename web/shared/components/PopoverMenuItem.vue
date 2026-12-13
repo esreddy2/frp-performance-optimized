@@ -19,7 +19,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject } from 'vue'
+import { computed, inject, unref, type Ref } from 'vue'
 import { Check } from '@element-plus/icons-vue'
 
 interface Props {
@@ -41,20 +41,20 @@ const emit = defineEmits<{
 const popoverMenu = inject<{
   close: () => void
   select: (value: string | number) => void
-  selectable: boolean
+  selectable: Ref<boolean> | boolean
   modelValue: () => string | number | null
 }>('popoverMenu')
 
 const isSelected = computed(() => {
-  if (!popoverMenu?.selectable || props.value === undefined) return false
-  return popoverMenu.modelValue() === props.value
+  if (!unref(popoverMenu?.selectable) || props.value === undefined) return false
+  return popoverMenu!.modelValue() === props.value
 })
 
 const handleClick = () => {
   if (props.disabled) return
 
-  if (popoverMenu?.selectable && props.value !== undefined) {
-    popoverMenu.select(props.value)
+  if (unref(popoverMenu?.selectable) && props.value !== undefined) {
+    popoverMenu!.select(props.value)
   } else {
     emit('click')
     popoverMenu?.close()

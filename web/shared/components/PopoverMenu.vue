@@ -68,6 +68,7 @@ import {
   computed,
   provide,
   inject,
+  toRef,
   watch,
   onMounted,
   onUnmounted,
@@ -135,21 +136,31 @@ const updateTriggerWidth = () => {
   }
 }
 
+const hasModelValue = computed(
+  () =>
+    props.modelValue !== null &&
+    props.modelValue !== undefined &&
+    props.modelValue !== '',
+)
+
 const inputValue = computed(() => {
   if (isOpen.value) return filterText.value
-  if (props.modelValue) return props.displayValue || ''
+  if (hasModelValue.value) return props.displayValue || ''
   return ''
 })
 
 const inputPlaceholder = computed(() => {
   if (isOpen.value) return props.filterPlaceholder
-  if (!props.modelValue) return props.displayValue || props.filterPlaceholder
+  if (!hasModelValue.value) return props.displayValue || props.filterPlaceholder
   return props.filterPlaceholder
 })
 
 const showClearIcon = computed(() => {
   return (
-    props.clearable && props.modelValue && isHovering.value && !props.disabled
+    props.clearable &&
+    hasModelValue.value &&
+    isHovering.value &&
+    !props.disabled
   )
 })
 
@@ -235,7 +246,7 @@ onUnmounted(() => {
 provide('popoverMenu', {
   close,
   select,
-  selectable: props.selectable,
+  selectable: toRef(props, 'selectable'),
   modelValue: () => props.modelValue,
 })
 </script>

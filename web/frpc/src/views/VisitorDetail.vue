@@ -31,6 +31,14 @@
       </ActionButton>
     </div>
 
+    <div v-else-if="loadError" class="load-error">
+      <p class="empty-text">Failed to load visitor</p>
+      <p class="empty-hint">{{ loadError }}</p>
+      <ActionButton variant="outline" @click="router.push('/visitors')">
+        Back to Visitors
+      </ActionButton>
+    </div>
+
     <div v-else-if="visitor" v-loading="loading" class="detail-content">
       <VisitorFormLayout
         v-if="formData"
@@ -45,7 +53,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import ActionButton from '@shared/components/ActionButton.vue'
@@ -57,33 +65,56 @@ import { storeVisitorToForm } from '../types'
 const route = useRoute()
 const router = useRouter()
 
-const visitorName = route.params.name as string
+const visitorName = computed(() => route.params.name as string)
 const visitor = ref<VisitorDefinition | null>(null)
 const loading = ref(true)
 const notFound = ref(false)
+const loadError = ref<string | null>(null)
 const isStore = ref(false)
 
-onMounted(async () => {
+const loadVisitor = async (name: string) => {
+  loading.value = true
+  visitor.value = null
+  notFound.value = false
+  loadError.value = null
+  isStore.value = false
+
   try {
-    const config = await getVisitorConfig(visitorName)
+    const config = await getVisitorConfig(name)
+    if (visitorName.value !== name) return
     visitor.value = config
 
     // Check if visitor is from the store (for Edit/Delete buttons)
     try {
-      await getStoreVisitor(visitorName)
+      await getStoreVisitor(name)
+      if (visitorName.value !== name) return
       isStore.value = true
     } catch {
       // Not a store visitor — Edit/Delete not available
     }
   } catch (err: any) {
+    if (visitorName.value !== name) return
     if (err?.status === 404 || err?.response?.status === 404) {
       notFound.value = true
     } else {
-      notFound.value = true
-      ElMessage.error('Failed to load visitor: ' + err.message)
+      const msg = err?.message || 'Unknown error'
+      loadError.value = msg
+      ElMessage.error('Failed to load visitor: ' + msg)
     }
   } finally {
-    loading.value = false
+    if (visitorName.value === name) {
+      loading.value = false
+    }
+  }
+}
+
+onMounted(() => {
+  loadVisitor(visitorName.value)
+})
+
+watch(visitorName, (newName, oldName) => {
+  if (newName && newName !== oldName) {
+    loadVisitor(newName)
   }
 })
 
@@ -93,7 +124,7 @@ const formData = computed<VisitorFormData | null>(() => {
 })
 
 const handleEdit = () => {
-  router.push('/visitors/' + encodeURIComponent(visitorName) + '/edit')
+  router.push('/visitors/' + encodeURIComponent(visitorName.value) + '/edit')
 }
 
 </script>
@@ -171,6 +202,7 @@ const handleEdit = () => {
 }
 
 .not-found,
+.load-error,
 .loading-area {
   text-align: center;
   padding: 60px $spacing-xl;

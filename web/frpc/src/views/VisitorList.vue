@@ -162,7 +162,6 @@ const doDelete = async () => {
     await visitorStore.deleteVisitor(deleteDialog.name)
     ElMessage.success('Visitor deleted')
     deleteDialog.visible = false
-    fetchData()
   } catch (err: any) {
     ElMessage.error('Delete failed: ' + (err.message || 'Unknown error'))
   } finally {
