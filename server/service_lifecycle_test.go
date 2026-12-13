@@ -432,3 +432,134 @@ func TestNewServiceReleasesMainListenerOnQUICFailure(t *testing.T) {
 	require.NoError(t, err, "main listener was not released after QUIC failure")
 	require.NoError(t, mainLn2.Close())
 }
+
+func TestNewServiceReleasesListenersOnTransportFailure(t *testing.T) {
+	for _, protocol := range []string{"kcp", "quic"} {
+		t.Run(protocol, func(t *testing.T) {
+			blocked, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer blocked.Close()
+			cfg := &v1.ServerConfig{BindAddr: "127.0.0.1", ProxyBindAddr: "127.0.0.1"}
+			require.NoError(t, cfg.Complete())
+
+			// Reserve both TCP ports together to keep the test addresses distinct.
+			var (
+				addresses = make([]string, 0, 2)
+				listeners = make([]net.Listener, 0, 2)
+			)
+			for _, port := range []*int{&cfg.TCPMuxHTTPConnectPort, &cfg.BindPort} {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = ln.Close() })
+				*port = ln.Addr().(*net.TCPAddr).Port
+				addresses = append(addresses, ln.Addr().String())
+				listeners = append(listeners, ln)
+			}
+			// No service starts until every reservation has been released.
+			for _, ln := range listeners {
+				require.NoError(t, ln.Close())
+			}
+			if protocol == "kcp" {
+				cfg.KCPBindPort = blocked.LocalAddr().(*net.UDPAddr).Port
+			} else {
+				cfg.QUICBindPort = blocked.LocalAddr().(*net.UDPAddr).Port
+				kcpReservation, err := net.ListenPacket("udp", "127.0.0.1:0")
+				require.NoError(t, err)
+				cfg.KCPBindPort = kcpReservation.LocalAddr().(*net.UDPAddr).Port
+				require.NoError(t, kcpReservation.Close())
+			}
+			svr, err := NewService(cfg)
+			if svr != nil {
+				defer svr.Close()
+			}
+			require.Nil(t, svr)
+			require.ErrorContains(t, err, "listen on "+protocol+" udp address")
+			assertLifecyclePorts(t, addresses, true)
+			if protocol == "quic" {
+				conn, err := net.ListenPacket("udp", net.JoinHostPort(cfg.BindAddr, fmt.Sprint(cfg.KCPBindPort)))
+				require.NoError(t, err, "KCP listener was not released")
+				require.NoError(t, conn.Close())
+			}
+		})
+	}
+}
+
+func TestNewServiceReleasesTCPMuxOnBindFailure(t *testing.T) {
+	blocked, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer blocked.Close()
+	cfg := &v1.ServerConfig{
+		BindAddr: "127.0.0.1", ProxyBindAddr: "127.0.0.1",
+		BindPort:              blocked.Addr().(*net.TCPAddr).Port,
+		TCPMuxHTTPConnectPort: freeLifecycleTCPPort(t),
+	}
+	require.NoError(t, cfg.Complete())
+	svr, err := NewService(cfg)
+	if svr != nil {
+		defer svr.Close()
+	}
+	require.Nil(t, svr)
+	require.ErrorContains(t, err, "create server listener error")
+	require.ErrorContains(t, err, blocked.Addr().String())
+	assertLifecyclePorts(t, []string{net.JoinHostPort(cfg.ProxyBindAddr, fmt.Sprint(cfg.TCPMuxHTTPConnectPort))}, true)
+}
+
+func TestNewServiceReleasesListenersOnVhostHTTPSBindFailure(t *testing.T) {
+	blocked, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer blocked.Close()
+
+	cfg := &v1.ServerConfig{
+		BindAddr:       "127.0.0.1",
+		ProxyBindAddr:  "127.0.0.1",
+		VhostHTTPSPort: blocked.Addr().(*net.TCPAddr).Port,
+	}
+	require.NoError(t, cfg.Complete())
+
+	tcpPorts := []*int{&cfg.BindPort, &cfg.TCPMuxHTTPConnectPort, &cfg.VhostHTTPPort}
+	tcpReservations := make([]net.Listener, 0, len(tcpPorts))
+	tcpAddresses := make([]string, 0, len(tcpPorts))
+	for _, port := range tcpPorts {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+		*port = ln.Addr().(*net.TCPAddr).Port
+		tcpReservations = append(tcpReservations, ln)
+		tcpAddresses = append(tcpAddresses, ln.Addr().String())
+	}
+
+	udpPorts := []*int{&cfg.KCPBindPort, &cfg.QUICBindPort}
+	udpReservations := make([]net.PacketConn, 0, len(udpPorts))
+	udpAddresses := make([]string, 0, len(udpPorts))
+	for _, port := range udpPorts {
+		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		*port = conn.LocalAddr().(*net.UDPAddr).Port
+		udpReservations = append(udpReservations, conn)
+		udpAddresses = append(udpAddresses, conn.LocalAddr().String())
+	}
+
+	for _, ln := range tcpReservations {
+		require.NoError(t, ln.Close())
+	}
+	for _, conn := range udpReservations {
+		require.NoError(t, conn.Close())
+	}
+
+	svr, err := NewService(cfg)
+	if svr != nil {
+		defer svr.Close()
+	}
+	require.Nil(t, svr)
+	require.ErrorContains(t, err, "create server listener error")
+	require.ErrorContains(t, err, blocked.Addr().String())
+
+	assertLifecyclePorts(t, tcpAddresses, true)
+	for _, address := range udpAddresses {
+		conn, err := net.ListenPacket("udp", address)
+		require.NoError(t, err, "UDP listener %s was not released", address)
+		require.NoError(t, conn.Close())
+	}
+	assertLifecyclePorts(t, []string{blocked.Addr().String()}, false)
+}

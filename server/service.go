@@ -220,6 +220,7 @@ func NewService(cfg *v1.ServerConfig) (svr *Service, err error) {
 
 		svr.rc.TCPMuxHTTPConnectMuxer, err = tcpmux.NewHTTPConnectTCPMuxer(l, cfg.TCPMuxPassthrough, vhostReadWriteTimeout)
 		if err != nil {
+			_ = l.Close()
 			return nil, fmt.Errorf("create vhost tcpMuxer error, %v", err)
 		}
 		log.Infof("tcpmux httpconnect multiplexer listen on %s, passthrough: %v", address, cfg.TCPMuxPassthrough)
@@ -411,6 +412,7 @@ func NewService(cfg *v1.ServerConfig) (svr *Service, err error) {
 
 		svr.rc.VhostHTTPSMuxer, err = vhost.NewHTTPSMuxer(l, vhostReadWriteTimeout)
 		if err != nil {
+			_ = l.Close()
 			return nil, fmt.Errorf("create vhost httpsMuxer error, %v", err)
 		}
 
@@ -436,8 +438,8 @@ func NewService(cfg *v1.ServerConfig) (svr *Service, err error) {
 	}
 	svr.rc.NatHoleController = nc
 
-	// Create HTTP servers after all other fallible steps, rolling back listeners
-	// if either server cannot be created.
+	// The deferred svrRef.Close() releases service-owned resources on every initialization error.
+	// Create the HTTP servers last so earlier failures avoid the global state change in assets.Load.
 	if cfg.WebServer.Port > 0 {
 		ws, err := httppkg.NewServer(cfg.WebServer)
 		if err != nil {

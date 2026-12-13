@@ -17,6 +17,18 @@ const (
 	FrpWebsocketPath = "/~!frp"
 )
 
+// onceCloseListener shares the underlying close result between Serve and Close.
+type onceCloseListener struct {
+	net.Listener
+	once sync.Once
+	err  error
+}
+
+func (l *onceCloseListener) Close() error {
+	l.once.Do(func() { l.err = l.Listener.Close() })
+	return l.err
+}
+
 type WebsocketListener struct {
 	ln       net.Listener
 	acceptCh chan net.Conn
@@ -24,18 +36,31 @@ type WebsocketListener struct {
 
 	server *http.Server
 
-	closeOnce sync.Once
+	closeOnce    sync.Once
+	teardownOnce sync.Once
 
 	mu       sync.Mutex
 	pending  map[net.Conn]func()
 	serveErr error
 }
 
-// NewWebsocketListener to handle websocket connections
-// ln: tcp listener for websocket connections
-func NewWebsocketListener(ln net.Listener) (wl *WebsocketListener) {
-	wl = &WebsocketListener{
-		ln:       ln,
+// NewWebsocketListener accepts WebSocket connections on ln and takes ownership of it.
+func NewWebsocketListener(ln net.Listener) *WebsocketListener {
+	wl := newUnstartedWebsocketListener(ln)
+	go func() {
+		defer wl.closeOnce.Do(func() { close(wl.done) })
+		if err := wl.server.Serve(wl.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			wl.mu.Lock()
+			wl.serveErr = err
+			wl.mu.Unlock()
+		}
+	}()
+	return wl
+}
+
+func newUnstartedWebsocketListener(ln net.Listener) *WebsocketListener {
+	wl := &WebsocketListener{
+		ln:       &onceCloseListener{Listener: ln},
 		acceptCh: make(chan net.Conn),
 		done:     make(chan struct{}),
 		pending:  make(map[net.Conn]func()),
@@ -93,15 +118,7 @@ func NewWebsocketListener(ln net.Listener) (wl *WebsocketListener) {
 		ReadHeaderTimeout: 60 * time.Second,
 	}
 
-	go func() {
-		defer wl.closeOnce.Do(func() { close(wl.done) })
-		if err := wl.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			wl.mu.Lock()
-			wl.serveErr = err
-			wl.mu.Unlock()
-		}
-	}()
-	return
+	return wl
 }
 
 func (p *WebsocketListener) Accept() (net.Conn, error) {
@@ -136,39 +153,46 @@ func (p *WebsocketListener) Accept() (net.Conn, error) {
 
 func (p *WebsocketListener) Close() error {
 	p.closeOnce.Do(func() { close(p.done) })
-	err := p.server.Close()
-
-	p.mu.Lock()
-	type pendingItem struct {
-		conn  net.Conn
-		close func()
-	}
-	items := make([]pendingItem, 0, len(p.pending))
-	for c, closeFn := range p.pending {
-		items = append(items, pendingItem{conn: c, close: closeFn})
-		delete(p.pending, c)
-	}
-	se := p.serveErr
-	p.mu.Unlock()
-
-	for _, item := range items {
-		item.close()
-		item.conn.Close()
-	}
-
-drain:
-	for {
-		select {
-		case c := <-p.acceptCh:
-			c.Close()
-		default:
-			break drain
+	var err error
+	p.teardownOnce.Do(func() {
+		err = p.server.Close()
+		// Serve may not have registered the listener when the server closed.
+		if closeErr := p.ln.Close(); err == nil {
+			err = closeErr
 		}
-	}
 
-	if err == nil && se != nil && !errors.Is(se, http.ErrServerClosed) {
-		err = se
-	}
+		p.mu.Lock()
+		type pendingItem struct {
+			conn  net.Conn
+			close func()
+		}
+		items := make([]pendingItem, 0, len(p.pending))
+		for c, closeFn := range p.pending {
+			items = append(items, pendingItem{conn: c, close: closeFn})
+			delete(p.pending, c)
+		}
+		se := p.serveErr
+		p.mu.Unlock()
+
+		for _, item := range items {
+			item.close()
+			item.conn.Close()
+		}
+
+	drain:
+		for {
+			select {
+			case c := <-p.acceptCh:
+				c.Close()
+			default:
+				break drain
+			}
+		}
+
+		if err == nil && se != nil && !errors.Is(se, http.ErrServerClosed) {
+			err = se
+		}
+	})
 	return err
 }
 
