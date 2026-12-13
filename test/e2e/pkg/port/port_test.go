@@ -105,7 +105,7 @@ func TestPortAllocatorRetryPruning(t *testing.T) {
 }
 
 func TestPortAllocatorRelease(t *testing.T) {
-	pa := NewAllocator(30000, 30010, 1, 0)
+	pa := NewAllocator(15000, 15010, 1, 0)
 	p := pa.Get()
 	require.NotZero(t, p)
 
@@ -124,7 +124,7 @@ func TestPortAllocatorRelease(t *testing.T) {
 
 func TestConcurrentPortAllocation(t *testing.T) {
 	const count = 10
-	pa := NewAllocator(35000, 35050, 1, 0)
+	pa := NewAllocator(15020, 15070, 1, 0)
 
 	var wg sync.WaitGroup
 	ports := make([]int, count)
@@ -147,7 +147,7 @@ func TestConcurrentPortAllocation(t *testing.T) {
 }
 
 func TestGetConsecutive(t *testing.T) {
-	pa := NewAllocator(10000, 30000, 16, 0)
+	pa := NewAllocator(15100, 15599, 16, 0)
 	require.Nil(t, pa.GetConsecutive(-1))
 	require.Nil(t, pa.GetConsecutive(0))
 	require.Nil(t, pa.GetConsecutive(defaultBlockSize+1))
@@ -165,7 +165,7 @@ func TestGetConsecutive(t *testing.T) {
 }
 
 func TestGetConsecutiveRelease(t *testing.T) {
-	ports := NewAllocator(10000, 30000, 1, 0).GetConsecutive(3)
+	ports := NewAllocator(15600, 15649, 1, 0).GetConsecutive(3)
 	require.Len(t, ports, 3)
 	pa := NewAllocator(ports[0], ports[2], 1, 0)
 	require.Equal(t, ports, pa.GetConsecutive(3))
@@ -216,7 +216,7 @@ func TestAllocatorSkipsLoopbackListeners(t *testing.T) {
 
 func TestAllocatorSearchesPastBusyPorts(t *testing.T) {
 	const busyCount = 41
-	ports := NewAllocator(10000, 30000, 1, 0).GetConsecutive(busyCount + 2)
+	ports := NewAllocator(15700, 15899, 1, 0).GetConsecutive(busyCount + 2)
 	require.Len(t, ports, busyCount+2)
 	for _, p := range ports[:busyCount] {
 		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
@@ -246,14 +246,14 @@ func TestAllocatorSearchesPastBusyPorts(t *testing.T) {
 }
 
 func TestPortAllocatorReleaseEdgeCases(t *testing.T) {
-	pa := NewAllocator(31000, 31003, 1, 0)
+	pa := NewAllocator(15910, 15913, 1, 0)
 	initialReserved := pa.reserved.Clone()
 
 	// Release invalid or unallocated ports must be safe no-ops and never inject ports into reserved.
 	pa.Release(0)
 	pa.Release(-1)
-	pa.Release(31000)
-	pa.Release(39999)
+	pa.Release(15910)
+	pa.Release(15999)
 
 	pa.mu.Lock()
 	require.True(t, pa.reserved.Equal(initialReserved))
@@ -274,7 +274,7 @@ func TestPortAllocatorReleaseEdgeCases(t *testing.T) {
 
 func TestGetConsecutiveEdgeCases(t *testing.T) {
 	t.Run("fewer reserved ports than count does not mutate state", func(t *testing.T) {
-		pa := NewAllocator(32000, 32001, 1, 0)
+		pa := NewAllocator(16000, 16001, 1, 0)
 		require.Nil(t, pa.GetConsecutive(3))
 		pa.mu.Lock()
 		require.Equal(t, 2, pa.reserved.Len())
@@ -283,7 +283,7 @@ func TestGetConsecutiveEdgeCases(t *testing.T) {
 	})
 
 	t.Run("non-contiguous 4-port blocks fail for count > blockSize", func(t *testing.T) {
-		pa := NewAllocator(32100, 32200, 2, 0)
+		pa := NewAllocator(16010, 16110, 2, 0)
 		require.Nil(t, pa.GetConsecutive(defaultBlockSize+1))
 	})
 
@@ -302,7 +302,7 @@ func TestGetConsecutiveEdgeCases(t *testing.T) {
 	})
 
 	t.Run("busy middle port evicts only busy port to used", func(t *testing.T) {
-		ports := NewAllocator(33000, 34000, 1, 0).GetConsecutive(3)
+		ports := NewAllocator(16120, 16220, 1, 0).GetConsecutive(3)
 		require.Len(t, ports, 3)
 
 		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[1])))
@@ -322,7 +322,7 @@ func TestGetConsecutiveEdgeCases(t *testing.T) {
 }
 
 func TestGetByNameInvalidFormat(t *testing.T) {
-	pa := NewAllocator(34100, 34105, 1, 0)
+	pa := NewAllocator(16230, 16235, 1, 0)
 	initialReserved := pa.reserved.Clone()
 
 	require.Zero(t, pa.GetByName("invalid"))
@@ -336,7 +336,7 @@ func TestGetByNameInvalidFormat(t *testing.T) {
 
 func TestConcurrentGetConsecutive(t *testing.T) {
 	const workers = 10
-	pa := NewAllocator(36000, 36200, 1, 0)
+	pa := NewAllocator(16300, 16500, 1, 0)
 
 	var wg sync.WaitGroup
 	results := make([][]int, workers)
@@ -369,7 +369,7 @@ func TestConcurrentGetConsecutive(t *testing.T) {
 
 func TestSinglePortRangeAndAllocatorLowerBound(t *testing.T) {
 	t.Run("WithRangePorts equal bounds in multi-port allocator", func(t *testing.T) {
-		probePorts := NewAllocator(41200, 41250, 1, 0).GetConsecutive(3)
+		probePorts := NewAllocator(16510, 16560, 1, 0).GetConsecutive(3)
 		require.Len(t, probePorts, 3)
 
 		target := probePorts[1]
@@ -383,8 +383,8 @@ func TestSinglePortRangeAndAllocatorLowerBound(t *testing.T) {
 	})
 
 	t.Run("invalid toPort name format", func(t *testing.T) {
-		pa := NewAllocator(41260, 41265, 1, 0)
-		require.Zero(t, pa.GetByName("Port_test_41260_bad"))
+		pa := NewAllocator(16570, 16575, 1, 0)
+		require.Zero(t, pa.GetByName("Port_test_16570_bad"))
 	})
 
 	t.Run("from <= 0 never reserves or returns port 0", func(t *testing.T) {
@@ -406,7 +406,7 @@ func TestSinglePortRangeAndAllocatorLowerBound(t *testing.T) {
 	})
 
 	t.Run("GetConsecutive(4) under mod > 1", func(t *testing.T) {
-		pa := NewAllocator(41300, 41331, 2, 0)
+		pa := NewAllocator(16600, 16631, 2, 0)
 		ports := pa.GetConsecutive(defaultBlockSize)
 		require.Len(t, ports, defaultBlockSize)
 		for i := 1; i < len(ports); i++ {
@@ -416,7 +416,7 @@ func TestSinglePortRangeAndAllocatorLowerBound(t *testing.T) {
 	})
 
 	t.Run("concurrent Get, GetConsecutive(4), and Release", func(t *testing.T) {
-		pa := NewAllocator(41400, 41599, 1, 0)
+		pa := NewAllocator(16700, 16899, 1, 0)
 		const workers = 12
 		var wg sync.WaitGroup
 		for i := range workers {

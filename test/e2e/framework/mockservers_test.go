@@ -26,7 +26,7 @@ func drainAllocator(pa *port.Allocator) int {
 }
 
 func TestMockServersUDSPortTracking(t *testing.T) {
-	pa := port.NewAllocator(40000, 40050, 1, 0)
+	pa := port.NewAllocator(21200, 21250, 1, 0)
 	servers := NewMockServers(pa)
 	defer servers.Close()
 
@@ -41,7 +41,7 @@ func TestMockServersUDSPortTracking(t *testing.T) {
 }
 
 func TestMockServersSTUNPortTracking(t *testing.T) {
-	pa := port.NewAllocator(40060, 40110, 1, 0)
+	pa := port.NewAllocator(21260, 21310, 1, 0)
 	servers := NewMockServers(pa)
 	defer servers.Close()
 
@@ -647,7 +647,7 @@ func TestFrameworkAllocConsecutivePorts(t *testing.T) {
 	gomega.RegisterTestingT(t)
 
 	f := &Framework{
-		portAllocator: port.NewAllocator(40150, 40169, 1, 0),
+		portAllocator: port.NewAllocator(21350, 21369, 1, 0),
 		usedPorts:     make(map[string]int),
 	}
 

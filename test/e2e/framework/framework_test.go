@@ -45,7 +45,7 @@ func TestFrameworkRenderTemplatesErrorReleasesPorts(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pa := port.NewAllocator(41100, 41109, 1, 0)
+			pa := port.NewAllocator(21100, 21109, 1, 0)
 			f := &Framework{
 				portAllocator: pa,
 				usedPorts:     make(map[string]int),
@@ -84,7 +84,7 @@ func TestFrameworkAfterEachClearsRegisteredServers(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
 	t.Setenv("TMPDIR", tmpDir)
 
-	pa := port.NewAllocator(41120, 41149, 1, 0)
+	pa := port.NewAllocator(21120, 21149, 1, 0)
 	f := &Framework{
 		portAllocator: pa,
 		usedPorts:     make(map[string]int),
@@ -126,7 +126,7 @@ func TestFrameworkRunServerEphemeralPort(t *testing.T) {
 
 func TestNewMockServersExhaustedAllocatorReleasesPorts(t *testing.T) {
 	// MockServers needs 6 ports; give allocator only 4 so allocation exhausts mid-way.
-	pa := port.NewAllocator(41160, 41163, 1, 0)
+	pa := port.NewAllocator(21160, 21163, 1, 0)
 	zeroSock := filepath.Join(os.TempDir(), "frp_echo_server_0.sock")
 	_ = os.Remove(zeroSock)
 
