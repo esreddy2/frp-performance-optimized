@@ -26,6 +26,7 @@ This repository is a personal fork of [fatedier/frp](https://github.com/fatedier
 - **Two-Phase Admission Control (`NewProxyResult`):** Server plugins can validate and commit proxy creation transactions before `frps` confirms registration to the client. If admission fails, compensating `CloseProxy` transactions are triggered automatically.
 - **Attempt ID Correlation:** Cryptographically random 128-bit `attempt_id` accompanies all `NewProxy`, `NewProxyResult`, and `CloseProxy` notifications to uniquely identify proxy generations.
 - **High-Capacity Non-Blocking Queue:** Expanded `CloseProxy` asynchronous notification FIFO from 256 to **2048** entries with a 30-second exponential backoff retry budget, bounded 25-second HTTP timeouts, and strict redirect prevention.
+- **Fixed 25s HTTP Plugin Timeout:** All `[[httpPlugins]]` RPC requests (`Login`, `NewProxy`, `NewProxyResult`, `CloseProxy`, `Ping`, `NewWorkConn`, `NewUserConn`) enforce a fixed, non-configurable **25-second** per-request HTTP timeout (`HTTPPluginRequestTimeout`) as a control-plane latency and DoS boundary. External webhooks should respond within **20 seconds** (requests exceeding 25 seconds fail, and `CloseProxy` transport timeouts retry only within its 30-second delivery budget).
 
 ### Programmatic Embedding & System CA Support
 - **Client Authentication Hooks:** Embedders of `client.NewService` can configure `ServiceOptions.OnFirstLoginSuccess` to inspect and veto authenticated sessions before proxies are registered, and supply `InitialRunID` to resume sessions.

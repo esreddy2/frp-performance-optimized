@@ -340,6 +340,7 @@ ops = ["NewProxy"]
 - path: http request url path for the POST request.
 - ops: operations plugin needs to handle (e.g. "Login", "NewProxy", ...).
 - tlsVerify: When the schema is https, we verify by default. Set this value to false if you want to skip verification.
+- Request timeout (fixed, not configurable): Every HTTP server-plugin request (`Login`, `NewProxy`, `NewProxyResult`, `CloseProxy`, `Ping`, `NewWorkConn`, `NewUserConn`) enforces a fixed 25-second end-to-end HTTP timeout (`HTTPPluginRequestTimeout`); no per-plugin `timeout` configuration option is exposed. External webhooks should respond within 20 seconds (`CloseProxy` retries nil-response transport failures within its 30-second delivery budget; see `NewProxyResult` above for `transport.heartbeatTimeout` validation).
 
 ### Metadata
 
