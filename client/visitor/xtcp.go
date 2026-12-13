@@ -421,7 +421,7 @@ func (qs *QUICTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, 
 	// XTCP peer proxies generate an ephemeral self-signed certificate via
 	// transport.NewServerTLSConfig("", "", ""), so no CA trust root is available
 	// on the visitor side; peer authentication is performed via the nathole SecretKey.
-	tlsConfig, err := transport.NewClientTLSConfig("", "", "", raddr.String())
+	tlsConfig, err := transport.NewClientTLSConfigWithSystemCA("", "", "", "", false)
 	if err != nil {
 		return fmt.Errorf("create tls config error: %v", err)
 	}

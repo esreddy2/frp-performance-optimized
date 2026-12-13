@@ -214,7 +214,6 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, 
 	if tlsConfig == nil {
 		return
 	}
-	tlsConfig.NextProtos = []string{"frp"}
 	quicConfig := &quic.Config{
 		MaxIdleTimeout:             time.Duration(pxy.clientCfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
 		MaxIncomingStreams:         int64(pxy.clientCfg.Transport.QUIC.MaxIncomingStreams),
