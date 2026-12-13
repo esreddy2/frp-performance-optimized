@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -805,4 +806,401 @@ func TestQUICTunnelSessionConcurrentInitCloseOpenRace(t *testing.T) {
 	session.Close()
 	_, openErr := session.OpenConn(ctx)
 	require.ErrorIs(t, openErr, ErrNoTunnelSession)
+}
+
+func startSingleStreamQUICListener(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	serverTLS, err := transport.NewServerTLSConfig("", "", "")
+	require.NoError(t, err)
+	serverTLS.NextProtos = []string{"frp"}
+
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	require.NoError(t, err)
+
+	ln, err := quic.Listen(udpConn, serverTLS, &quic.Config{
+		MaxIdleTimeout:     5 * time.Second,
+		MaxIncomingStreams: 1,
+	})
+	require.NoError(t, err)
+
+	acceptCtx, acceptCancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			conn, acceptErr := ln.Accept(acceptCtx)
+			if acceptErr != nil {
+				return
+			}
+			wg.Go(func() {
+				for {
+					stream, streamErr := conn.AcceptStream(acceptCtx)
+					if streamErr != nil {
+						return
+					}
+					wg.Go(func() {
+						_, _ = io.Copy(stream, stream)
+						_ = stream.Close()
+					})
+				}
+			})
+		}
+	})
+
+	t.Cleanup(func() {
+		acceptCancel()
+		_ = ln.Close()
+		_ = udpConn.Close()
+		wg.Wait()
+	})
+	return udpConn.LocalAddr().(*net.UDPAddr)
+}
+
+func TestQUICTunnelSessionOpenConnUnblockedByCloseAndReInit(t *testing.T) {
+	t.Run("close_unblocks_open_conn", func(t *testing.T) {
+		raddr := startSingleStreamQUICListener(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		udp1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+
+		session := NewQUICTunnelSession(newTestQUICClientConfig())
+		defer session.Close()
+		require.NoError(t, session.Init(ctx, udp1, raddr))
+
+		// Saturate MaxIncomingStreams=1 by keeping the first stream open.
+		stream1, err := session.OpenConn(ctx)
+		require.NoError(t, err)
+		defer func() { _ = stream1.Close() }()
+		_, err = stream1.Write([]byte("hold"))
+		require.NoError(t, err)
+		echoBuf := make([]byte, 4)
+		_, err = io.ReadFull(stream1, echoBuf)
+		require.NoError(t, err)
+		require.Equal(t, []byte("hold"), echoBuf)
+
+		openCtx, openCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer openCancel()
+
+		entering := make(chan struct{})
+		openErrCh := make(chan error, 1)
+		go func() {
+			close(entering)
+			conn, openErr := session.OpenConn(openCtx)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			openErrCh <- openErr
+		}()
+
+		<-entering
+		select {
+		case openErr := <-openErrCh:
+			t.Fatalf("expected 2nd OpenConn to block with MaxIncomingStreams=1 saturated, got early return: %v", openErr)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		closeStart := time.Now()
+		session.Close()
+		require.Less(t, time.Since(closeStart), time.Second, "Close() must not block on saturated OpenConn")
+
+		select {
+		case openErr := <-openErrCh:
+			require.Error(t, openErr)
+			require.NotErrorIs(t, openErr, ErrNoTunnelSession)
+			require.NotErrorIs(t, openErr, context.DeadlineExceeded)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for blocked OpenConn to unblock after Close()")
+		}
+	})
+
+	t.Run("reinit_unblocks_open_conn", func(t *testing.T) {
+		raddr := startSingleStreamQUICListener(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		udp1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+
+		session := NewQUICTunnelSession(newTestQUICClientConfig())
+		defer session.Close()
+		require.NoError(t, session.Init(ctx, udp1, raddr))
+
+		// Saturate MaxIncomingStreams=1 by keeping the first stream open.
+		stream1, err := session.OpenConn(ctx)
+		require.NoError(t, err)
+		defer func() { _ = stream1.Close() }()
+		_, err = stream1.Write([]byte("hold"))
+		require.NoError(t, err)
+		echoBuf := make([]byte, 4)
+		_, err = io.ReadFull(stream1, echoBuf)
+		require.NoError(t, err)
+		require.Equal(t, []byte("hold"), echoBuf)
+
+		openCtx, openCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer openCancel()
+
+		entering := make(chan struct{})
+		openErrCh := make(chan error, 1)
+		go func() {
+			close(entering)
+			conn, openErr := session.OpenConn(openCtx)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			openErrCh <- openErr
+		}()
+
+		<-entering
+		select {
+		case openErr := <-openErrCh:
+			t.Fatalf("expected 2nd OpenConn to block with MaxIncomingStreams=1 saturated, got early return: %v", openErr)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		udp2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+
+		reinitStart := time.Now()
+		err = session.Init(ctx, udp2, raddr)
+		require.NoError(t, err)
+		require.Less(t, time.Since(reinitStart), time.Second, "re-Init() must not block on saturated OpenConn")
+
+		select {
+		case openErr := <-openErrCh:
+			require.Error(t, openErr)
+			require.NotErrorIs(t, openErr, ErrNoTunnelSession)
+			require.NotErrorIs(t, openErr, context.DeadlineExceeded)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for blocked OpenConn to unblock after re-Init()")
+		}
+
+		// Verify the re-initialized session can open and echo on a fresh stream.
+		conn2, err := session.OpenConn(ctx)
+		require.NoError(t, err)
+		_, err = conn2.Write([]byte("reinit-ok"))
+		require.NoError(t, err)
+		buf := make([]byte, 9)
+		_, err = io.ReadFull(conn2, buf)
+		require.NoError(t, err)
+		require.Equal(t, []byte("reinit-ok"), buf)
+		_ = conn2.Close()
+	})
+
+	t.Run("nil_context_uses_background", func(t *testing.T) {
+		raddr := startSingleStreamQUICListener(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		udp1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+
+		session := NewQUICTunnelSession(newTestQUICClientConfig())
+		defer session.Close()
+		require.NoError(t, session.Init(ctx, udp1, raddr))
+
+		//nolint:staticcheck // intentionally testing nil context fallback
+		conn, err := session.OpenConn(nil)
+		require.NoError(t, err)
+		_, err = conn.Write([]byte("ok"))
+		require.NoError(t, err)
+		buf := make([]byte, 2)
+		_, err = io.ReadFull(conn, buf)
+		require.NoError(t, err)
+		require.Equal(t, []byte("ok"), buf)
+		_ = conn.Close()
+	})
+}
+
+func TestKCPTunnelSessionOpenConnUnblockedByCloseAndReInit(t *testing.T) {
+	newBlackholeAddr := func(t *testing.T) *net.UDPAddr {
+		t.Helper()
+		blackhole, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = blackhole.Close() })
+		return blackhole.LocalAddr().(*net.UDPAddr)
+	}
+
+	saturateYamuxSynCh := func(t *testing.T, ctx context.Context, session TunnelSession) {
+		t.Helper()
+		backlog := fmux.DefaultConfig().AcceptBacklog
+		for range backlog {
+			conn, openErr := session.OpenConn(ctx)
+			require.NoError(t, openErr)
+			require.NotNil(t, conn)
+		}
+	}
+
+	t.Run("close_unblocks_open_conn", func(t *testing.T) {
+		blackholeAddr := newBlackholeAddr(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		udp1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+
+		session := NewKCPTunnelSession()
+		defer session.Close()
+		require.NoError(t, session.Init(ctx, udp1, blackholeAddr))
+
+		saturateYamuxSynCh(t, ctx, session)
+
+		openCtx, openCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer openCancel()
+
+		entering := make(chan struct{})
+		openErrCh := make(chan error, 1)
+		go func() {
+			close(entering)
+			conn, openErr := session.OpenConn(openCtx)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			openErrCh <- openErr
+		}()
+
+		<-entering
+		select {
+		case openErr := <-openErrCh:
+			t.Fatalf("expected 257th OpenConn to block on full yamux synCh, got early return: %v", openErr)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		closeStart := time.Now()
+		session.Close()
+		require.Less(t, time.Since(closeStart), time.Second, "Close() must not block on saturated OpenConn")
+
+		select {
+		case openErr := <-openErrCh:
+			require.Error(t, openErr)
+			require.NotErrorIs(t, openErr, ErrNoTunnelSession)
+			require.True(t, errors.Is(openErr, fmux.ErrSessionShutdown), "expected yamux ErrSessionShutdown, got: %v", openErr)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for blocked KCP OpenConn to unblock after Close()")
+		}
+	})
+
+	t.Run("reinit_unblocks_open_conn", func(t *testing.T) {
+		blackholeAddr := newBlackholeAddr(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		udp1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+
+		session := NewKCPTunnelSession()
+		defer session.Close()
+		require.NoError(t, session.Init(ctx, udp1, blackholeAddr))
+
+		saturateYamuxSynCh(t, ctx, session)
+
+		openCtx, openCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer openCancel()
+
+		entering := make(chan struct{})
+		openErrCh := make(chan error, 1)
+		go func() {
+			close(entering)
+			conn, openErr := session.OpenConn(openCtx)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			openErrCh <- openErr
+		}()
+
+		<-entering
+		select {
+		case openErr := <-openErrCh:
+			t.Fatalf("expected 257th OpenConn to block on full yamux synCh, got early return: %v", openErr)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Start a healthy KCP peer for re-Init().
+		udp2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+		clientAddr2 := udp2.LocalAddr().(*net.UDPAddr)
+
+		serverUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+		peerAddr := serverUDP.LocalAddr().(*net.UDPAddr)
+		require.NoError(t, serverUDP.Close())
+
+		sConn, err := net.DialUDP("udp", peerAddr, clientAddr2)
+		require.NoError(t, err)
+		remote, err := netpkg.NewKCPConnFromUDP(sConn, true, clientAddr2.String())
+		require.NoError(t, err)
+
+		fmuxCfg := fmux.DefaultConfig()
+		fmuxCfg.KeepAliveInterval = 10 * time.Second
+		fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
+		fmuxCfg.LogOutput = io.Discard
+		peerSess, err := fmux.Server(remote, fmuxCfg)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = peerSess.Close()
+			_ = sConn.Close()
+		})
+		go func() {
+			for {
+				stream, acceptErr := peerSess.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(s net.Conn) {
+					defer s.Close()
+					_, _ = io.Copy(s, s)
+				}(stream)
+			}
+		}()
+
+		reinitStart := time.Now()
+		err = session.Init(ctx, udp2, peerAddr)
+		require.NoError(t, err)
+		require.Less(t, time.Since(reinitStart), time.Second, "re-Init() must not block on saturated OpenConn")
+
+		select {
+		case openErr := <-openErrCh:
+			require.Error(t, openErr)
+			require.NotErrorIs(t, openErr, ErrNoTunnelSession)
+			require.True(t, errors.Is(openErr, fmux.ErrSessionShutdown), "expected yamux ErrSessionShutdown, got: %v", openErr)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for blocked KCP OpenConn to unblock after re-Init()")
+		}
+
+		// Verify the re-initialized session can open and echo on a fresh stream.
+		conn2, err := session.OpenConn(ctx)
+		require.NoError(t, err)
+		_, err = conn2.Write([]byte("kcp-reinit"))
+		require.NoError(t, err)
+		buf := make([]byte, 10)
+		_, err = io.ReadFull(conn2, buf)
+		require.NoError(t, err)
+		require.Equal(t, []byte("kcp-reinit"), buf)
+		_ = conn2.Close()
+	})
+
+	t.Run("canceled_ctx_checks", func(t *testing.T) {
+		canceledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+
+		session := NewKCPTunnelSession()
+		defer session.Close()
+
+		// Uninitialized session still returns ErrNoTunnelSession even if ctx is canceled.
+		_, err := session.OpenConn(canceledCtx)
+		require.ErrorIs(t, err, ErrNoTunnelSession)
+
+		blackholeAddr := newBlackholeAddr(t)
+		udp1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+		require.NoError(t, session.Init(context.Background(), udp1, blackholeAddr))
+
+		_, err = session.OpenConn(canceledCtx)
+		require.ErrorIs(t, err, context.Canceled)
+	})
 }

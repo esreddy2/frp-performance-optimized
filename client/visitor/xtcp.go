@@ -426,15 +426,18 @@ func (ks *KCPTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, r
 	return nil
 }
 
-func (ks *KCPTunnelSession) OpenConn(_ context.Context) (net.Conn, error) {
+func (ks *KCPTunnelSession) OpenConn(ctx context.Context) (net.Conn, error) {
 	if ks == nil {
 		return nil, ErrNoTunnelSession
 	}
 	ks.mu.RLock()
-	defer ks.mu.RUnlock()
 	session := ks.session
+	ks.mu.RUnlock()
 	if session == nil {
 		return nil, ErrNoTunnelSession
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return session.Open()
 }
@@ -544,9 +547,12 @@ func (qs *QUICTunnelSession) OpenConn(ctx context.Context) (net.Conn, error) {
 	if qs == nil {
 		return nil, ErrNoTunnelSession
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	qs.mu.RLock()
-	defer qs.mu.RUnlock()
 	session := qs.session
+	qs.mu.RUnlock()
 	if session == nil {
 		return nil, ErrNoTunnelSession
 	}
