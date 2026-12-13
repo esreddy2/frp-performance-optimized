@@ -32,6 +32,7 @@ node_modules/
 *.swp
 
 # AI
+.agents/
 .claude/
 .sisyphus/
 .superpowers/
