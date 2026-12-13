@@ -80,13 +80,34 @@ func WithCustomHandler(handler func(net.Conn)) Option {
 }
 
 func (s *Server) Run() error {
+	if s == nil {
+		return fmt.Errorf("stream server is nil")
+	}
+
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+
+	if s.closed {
+		return fmt.Errorf("stream server already closed")
+	}
+	if s.l != nil {
+		return fmt.Errorf("stream server already running")
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	if s.handler == nil {
+		s.handler = s.handle
+	}
+
 	if err := s.initListener(); err != nil {
 		return err
 	}
 
+	ln := s.l
 	s.wg.Go(func() {
 		for {
-			c, err := s.l.Accept()
+			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
@@ -113,6 +134,10 @@ func (s *Server) Run() error {
 }
 
 func (s *Server) Close() error {
+	if s == nil {
+		return nil
+	}
+
 	s.connsMu.Lock()
 	if s.closed {
 		s.connsMu.Unlock()
@@ -132,18 +157,35 @@ func (s *Server) Close() error {
 	return err
 }
 
-func (s *Server) initListener() (err error) {
+func (s *Server) initListener() error {
+	var (
+		l   net.Listener
+		err error
+	)
 	switch s.netType {
 	case TCP:
-		s.l, err = net.Listen("tcp", net.JoinHostPort(s.bindAddr, strconv.Itoa(s.bindPort)))
+		l, err = net.Listen("tcp", net.JoinHostPort(s.bindAddr, strconv.Itoa(s.bindPort)))
 	case UDP:
-		s.l, err = libnet.ListenUDP(s.bindAddr, s.bindPort)
+		var udpLn *libnet.UDPListener
+		udpLn, err = libnet.ListenUDP(s.bindAddr, s.bindPort)
+		if err == nil && udpLn != nil {
+			l = udpLn
+		}
 	case Unix:
-		s.l, err = net.Listen("unix", s.bindAddr)
+		l, err = net.Listen("unix", s.bindAddr)
 	default:
 		return fmt.Errorf("unknown server type: %s", s.netType)
 	}
-	return err
+	if err != nil {
+		s.l = nil
+		return err
+	}
+	if l == nil {
+		s.l = nil
+		return fmt.Errorf("listener is nil for server type: %s", s.netType)
+	}
+	s.l = l
+	return nil
 }
 
 func (s *Server) handle(c net.Conn) {
@@ -167,9 +209,15 @@ func (s *Server) handle(c net.Conn) {
 }
 
 func (s *Server) BindAddr() string {
+	if s == nil {
+		return ""
+	}
 	return s.bindAddr
 }
 
 func (s *Server) BindPort() int {
+	if s == nil {
+		return 0
+	}
 	return s.bindPort
 }
