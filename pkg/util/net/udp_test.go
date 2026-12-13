@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,4 +211,465 @@ func TestUDPListenerWriteLoopRecoversFromTransientError(t *testing.T) {
 	n, err := client.Read(buf)
 	require.NoError(t, err)
 	require.Equal(t, string(validMsg), string(buf[:n]))
+}
+
+type noopUDPTestConn struct{}
+
+func (noopUDPTestConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (noopUDPTestConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (noopUDPTestConn) Close() error                     { return nil }
+func (noopUDPTestConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (noopUDPTestConn) RemoteAddr() net.Addr             { return &net.UDPAddr{} }
+func (noopUDPTestConn) SetDeadline(time.Time) error      { return nil }
+func (noopUDPTestConn) SetReadDeadline(time.Time) error  { return nil }
+func (noopUDPTestConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestUDPListenerNilAndIdempotentClose(t *testing.T) {
+	raddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+
+	var nilLn *UDPListener
+	require.NotPanics(t, func() {
+		require.NoError(t, nilLn.Close())
+		require.Nil(t, nilLn.Addr())
+		_, acceptErr := nilLn.Accept()
+		require.Error(t, acceptErr)
+		require.Error(t, nilLn.WriteMsg([]byte("nil"), raddr))
+	})
+
+	nilListenerConn := NewFakeUDPConn(nil, nil, raddr)
+	defer func() { _ = nilListenerConn.Close() }()
+	_, err := nilListenerConn.Write([]byte("nil-listener"))
+	require.Error(t, err)
+
+	ln, err := ListenUDP("127.0.0.1", 0)
+	require.NoError(t, err)
+
+	require.NoError(t, ln.Close())
+	require.NoError(t, ln.Close())
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if closeErr := ln.Close(); closeErr != nil {
+				t.Errorf("concurrent Close() failed: %v", closeErr)
+			}
+		})
+	}
+	wg.Wait()
+
+	acceptDone := make(chan error, 1)
+	go func() {
+		_, acceptErr := ln.Accept()
+		acceptDone <- acceptErr
+	}()
+	select {
+	case acceptErr := <-acceptDone:
+		require.Error(t, acceptErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Accept() did not return after Close()")
+	}
+
+	require.Error(t, ln.WriteMsg([]byte("after-close"), raddr))
+}
+
+func TestFakeUDPConnCloseDoesNotEvictNewerConn(t *testing.T) {
+	ln, err := ListenUDP("127.0.0.1", 0)
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+
+	raddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 45678}
+	key := raddr.String()
+
+	fc1 := NewFakeUDPConn(ln, ln.Addr(), raddr)
+	fc2 := NewFakeUDPConn(ln, ln.Addr(), raddr)
+
+	ln.mu.Lock()
+	ln.fakeConns[key] = fc2
+	ln.mu.Unlock()
+
+	require.NoError(t, fc1.Close())
+
+	ln.mu.Lock()
+	current, exists := ln.fakeConns[key]
+	ln.mu.Unlock()
+	require.True(t, exists)
+	require.Same(t, fc2, current)
+
+	require.NoError(t, fc2.Close())
+
+	ln.mu.Lock()
+	_, exists = ln.fakeConns[key]
+	ln.mu.Unlock()
+	require.False(t, exists)
+}
+
+func TestUDPListenerPacketFloodConcurrentClose(t *testing.T) {
+	const (
+		iterations = 15
+		numClients = 6
+	)
+	payload := []byte("udp-listener-flood")
+
+	t.Run("with_accept_and_echo_drain", func(t *testing.T) {
+		for range iterations {
+			ln, err := ListenUDP("127.0.0.1", 0)
+			require.NoError(t, err)
+			listenAddr := ln.Addr().(*net.UDPAddr)
+
+			firstAccepted := make(chan struct{})
+			var firstOnce sync.Once
+			var acceptWg sync.WaitGroup
+			var handlerWg sync.WaitGroup
+			acceptWg.Go(func() {
+				for {
+					conn, acceptErr := ln.Accept()
+					if acceptErr != nil {
+						return
+					}
+					firstOnce.Do(func() { close(firstAccepted) })
+					handlerWg.Go(func() {
+						defer func() { _ = conn.Close() }()
+						buf := make([]byte, 256)
+						for {
+							n, readErr := conn.Read(buf)
+							if readErr != nil {
+								return
+							}
+							if _, writeErr := conn.Write(buf[:n]); writeErr != nil {
+								return
+							}
+						}
+					})
+				}
+			})
+
+			stopClients := make(chan struct{})
+			var startedWg sync.WaitGroup
+			var clientWg sync.WaitGroup
+			for range numClients {
+				startedWg.Add(1)
+				clientWg.Go(func() {
+					client, dialErr := net.DialUDP("udp", nil, listenAddr)
+					if dialErr != nil {
+						startedWg.Done()
+						t.Errorf("DialUDP failed: %v", dialErr)
+						return
+					}
+					defer func() { _ = client.Close() }()
+
+					_, writeErr := client.Write(payload)
+					startedWg.Done()
+					if writeErr != nil {
+						return
+					}
+					for {
+						select {
+						case <-stopClients:
+							return
+						default:
+						}
+						if _, err := client.Write(payload); err != nil {
+							return
+						}
+					}
+				})
+			}
+
+			startedWg.Wait()
+			select {
+			case <-firstAccepted:
+			case <-time.After(2 * time.Second):
+				close(stopClients)
+				_ = ln.Close()
+				clientWg.Wait()
+				acceptWg.Wait()
+				handlerWg.Wait()
+				t.Fatal("timed out waiting for first UDP connection accept")
+			}
+
+			time.Sleep(time.Millisecond)
+
+			var closeWg sync.WaitGroup
+			for range 2 {
+				closeWg.Go(func() {
+					if closeErr := ln.Close(); closeErr != nil {
+						t.Errorf("Close() failed: %v", closeErr)
+					}
+				})
+			}
+
+			done := make(chan struct{})
+			go func() {
+				closeWg.Wait()
+				close(stopClients)
+				clientWg.Wait()
+				acceptWg.Wait()
+				handlerWg.Wait()
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				close(stopClients)
+				t.Fatal("UDPListener Close() or handlers deadlocked under packet flood")
+			}
+		}
+	})
+
+	t.Run("without_accept_drain", func(t *testing.T) {
+		for range iterations {
+			ln, err := ListenUDP("127.0.0.1", 0)
+			require.NoError(t, err)
+			listenAddr := ln.Addr().(*net.UDPAddr)
+
+			stopClients := make(chan struct{})
+			var startedWg sync.WaitGroup
+			var clientWg sync.WaitGroup
+			for range numClients {
+				startedWg.Add(1)
+				clientWg.Go(func() {
+					client, dialErr := net.DialUDP("udp", nil, listenAddr)
+					if dialErr != nil {
+						startedWg.Done()
+						t.Errorf("DialUDP failed: %v", dialErr)
+						return
+					}
+					defer func() { _ = client.Close() }()
+
+					_, writeErr := client.Write(payload)
+					startedWg.Done()
+					if writeErr != nil {
+						return
+					}
+					for {
+						select {
+						case <-stopClients:
+							return
+						default:
+						}
+						if _, err := client.Write(payload); err != nil {
+							return
+						}
+					}
+				})
+			}
+
+			startedWg.Wait()
+			time.Sleep(2 * time.Millisecond)
+
+			var closeWg sync.WaitGroup
+			for range 2 {
+				closeWg.Go(func() {
+					if closeErr := ln.Close(); closeErr != nil {
+						t.Errorf("Close() failed: %v", closeErr)
+					}
+				})
+			}
+
+			done := make(chan struct{})
+			go func() {
+				closeWg.Wait()
+				close(stopClients)
+				clientWg.Wait()
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				close(stopClients)
+				t.Fatal("UDPListener Close() deadlocked with unaccepted connections")
+			}
+
+			require.Error(t, ln.WriteMsg([]byte("after-close"), listenAddr))
+		}
+	})
+}
+
+func TestUDPListenerAcceptChFullConcurrentClose(t *testing.T) {
+	ln, err := ListenUDP("127.0.0.1", 0)
+	require.NoError(t, err)
+	listenAddr := ln.Addr().(*net.UDPAddr)
+
+	for range cap(ln.acceptCh) {
+		ln.acceptCh <- noopUDPTestConn{}
+	}
+
+	stopClients := make(chan struct{})
+	var startedWg sync.WaitGroup
+	var clientWg sync.WaitGroup
+	for range 4 {
+		startedWg.Add(1)
+		clientWg.Go(func() {
+			client, dialErr := net.DialUDP("udp", nil, listenAddr)
+			if dialErr != nil {
+				startedWg.Done()
+				t.Errorf("DialUDP failed: %v", dialErr)
+				return
+			}
+			defer func() { _ = client.Close() }()
+
+			_, writeErr := client.Write([]byte("full-accept-ch"))
+			startedWg.Done()
+			if writeErr != nil {
+				return
+			}
+			for {
+				select {
+				case <-stopClients:
+					return
+				default:
+				}
+				if _, err := client.Write([]byte("full-accept-ch")); err != nil {
+					return
+				}
+			}
+		})
+	}
+
+	startedWg.Wait()
+	time.Sleep(2 * time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- ln.Close()
+	}()
+
+	select {
+	case closeErr := <-done:
+		require.NoError(t, closeErr)
+	case <-time.After(3 * time.Second):
+		close(stopClients)
+		t.Fatal("Close() deadlocked when acceptCh was full")
+	}
+
+	close(stopClients)
+	clientWg.Wait()
+}
+
+func TestUDPListenerWriteChAndFakeConnWriteConcurrentClose(t *testing.T) {
+	t.Run("FakeUDPConn_Write_and_WriteMsg_concurrent_with_Close", func(t *testing.T) {
+		for range 15 {
+			ln, err := ListenUDP("127.0.0.1", 0)
+			require.NoError(t, err)
+			listenAddr := ln.Addr().(*net.UDPAddr)
+
+			client, err := net.DialUDP("udp", nil, listenAddr)
+			require.NoError(t, err)
+			clientAddr := client.LocalAddr().(*net.UDPAddr)
+
+			_, err = client.Write([]byte("init"))
+			require.NoError(t, err)
+
+			serverConn, err := ln.Accept()
+			require.NoError(t, err)
+
+			var wroteAny atomic.Bool
+			var writerWg sync.WaitGroup
+			for range 4 {
+				writerWg.Go(func() {
+					for {
+						if _, writeErr := serverConn.Write([]byte("conn-reply")); writeErr != nil {
+							return
+						}
+						wroteAny.Store(true)
+					}
+				})
+			}
+			for range 2 {
+				writerWg.Go(func() {
+					for {
+						if writeErr := ln.WriteMsg([]byte("listener-reply"), clientAddr); writeErr != nil {
+							return
+						}
+						wroteAny.Store(true)
+					}
+				})
+			}
+
+			deadline := time.Now().Add(time.Second)
+			for !wroteAny.Load() && time.Now().Before(deadline) {
+				time.Sleep(100 * time.Microsecond)
+			}
+
+			var closeWg sync.WaitGroup
+			for range 2 {
+				closeWg.Go(func() {
+					if closeErr := ln.Close(); closeErr != nil {
+						t.Errorf("Close() failed: %v", closeErr)
+					}
+				})
+			}
+
+			done := make(chan struct{})
+			go func() {
+				closeWg.Wait()
+				writerWg.Wait()
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				_ = client.Close()
+				t.Fatal("writers or Close() deadlocked")
+			}
+
+			_, writeErr := serverConn.Write([]byte("after-close"))
+			require.Error(t, writeErr)
+			require.Error(t, ln.WriteMsg([]byte("after-close"), clientAddr))
+			_ = client.Close()
+		}
+	})
+
+	t.Run("saturated_writeCh_unblocks_on_Close", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		require.NoError(t, err)
+		defer func() { _ = sink.Close() }()
+		sinkAddr := sink.LocalAddr().(*net.UDPAddr)
+
+		for range 10 {
+			ln, err := ListenUDP("127.0.0.1", 0)
+			require.NoError(t, err)
+
+			var writerWg sync.WaitGroup
+			for range 8 {
+				writerWg.Go(func() {
+					for range 300 {
+						if writeErr := ln.WriteMsg([]byte("burst"), sinkAddr); writeErr != nil {
+							return
+						}
+					}
+				})
+			}
+
+			time.Sleep(500 * time.Microsecond)
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- ln.Close()
+			}()
+
+			select {
+			case closeErr := <-closeDone:
+				require.NoError(t, closeErr)
+			case <-time.After(3 * time.Second):
+				t.Fatal("Close() deadlocked with saturated writeCh")
+			}
+
+			writersDone := make(chan struct{})
+			go func() {
+				writerWg.Wait()
+				close(writersDone)
+			}()
+
+			select {
+			case <-writersDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("WriteMsg callers deadlocked after Close() with saturated writeCh")
+			}
+
+			require.Error(t, ln.WriteMsg([]byte("after-close"), sinkAddr))
+		}
+	})
 }

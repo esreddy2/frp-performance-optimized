@@ -92,8 +92,8 @@ func (c *FakeUDPConn) touch() {
 		return
 	}
 	c.lastActive = time.Now()
-	c.mu.Unlock()
 	c.resetIdleTimer()
+	c.mu.Unlock()
 }
 
 func (c *FakeUDPConn) putPacket(content []byte) {
@@ -147,6 +147,9 @@ func (c *FakeUDPConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *FakeUDPConn) Write(b []byte) (n int, err error) {
+	if c == nil || c.l == nil {
+		return 0, io.ErrClosedPipe
+	}
 	c.mu.RLock()
 	if c.closeFlag {
 		c.mu.RUnlock()
@@ -177,13 +180,15 @@ func (c *FakeUDPConn) Close() error {
 		c.closeFlag = true
 		close(c.packets)
 	}
+	c.stopIdleTimer()
 	c.mu.Unlock()
 
-	c.stopIdleTimer()
-
-	if c.l != nil {
+	if c.l != nil && c.remoteAddr != nil {
+		key := c.remoteAddr.String()
 		c.l.mu.Lock()
-		delete(c.l.fakeConns, c.remoteAddr.String())
+		if c.l.fakeConns[key] == c {
+			delete(c.l.fakeConns, key)
+		}
 		c.l.mu.Unlock()
 	}
 	return nil
@@ -240,15 +245,25 @@ func (c *FakeUDPConn) SetWriteDeadline(_ time.Time) error {
 }
 
 type UDPListener struct {
-	addr      net.Addr
-	acceptCh  chan net.Conn
-	writeCh   chan *UDPPacket
-	readConn  net.Conn
-	closeFlag bool
-	mu        sync.Mutex
-	closeOnce sync.Once
+	addr        net.Addr
+	acceptCh    chan net.Conn
+	writeCh     chan *UDPPacket
+	closeCh     chan struct{}
+	readConn    net.Conn
+	closeFlag   bool
+	mu          sync.Mutex
+	writeMu     sync.RWMutex
+	closeChOnce sync.Once
+	closeOnce   sync.Once
+	wg          sync.WaitGroup
 
 	fakeConns map[string]*FakeUDPConn
+}
+
+func (l *UDPListener) signalClose() {
+	l.closeChOnce.Do(func() {
+		close(l.closeCh)
+	})
 }
 
 func ListenUDP(bindAddr string, bindPort int) (l *UDPListener, err error) {
@@ -268,31 +283,34 @@ func ListenUDP(bindAddr string, bindPort int) (l *UDPListener, err error) {
 		addr:      udpAddr,
 		acceptCh:  make(chan net.Conn, 1024),
 		writeCh:   make(chan *UDPPacket, 1000),
+		closeCh:   make(chan struct{}),
 		readConn:  readConn,
 		fakeConns: make(map[string]*FakeUDPConn),
 	}
 
 	// for reading
-	go func() {
+	l.wg.Go(func() {
 		for {
 			buf := pool.GetBuf(1450)
 			n, remoteAddr, err := readConn.ReadFromUDP(buf)
 			if err != nil {
 				pool.PutBuf(buf)
-				l.mu.Lock()
-				if !l.closeFlag {
-					l.closeFlag = true
-				}
-				l.mu.Unlock()
-				l.closeChannels()
+				l.signalClose()
 				return
+			}
+
+			select {
+			case <-l.closeCh:
+				pool.PutBuf(buf)
+				return
+			default:
 			}
 
 			l.mu.Lock()
 			if l.closeFlag {
 				l.mu.Unlock()
 				pool.PutBuf(buf)
-				continue
+				return
 			}
 			fakeConn, exist := l.fakeConns[remoteAddr.String()]
 			if !exist || fakeConn.IsClosed() {
@@ -305,49 +323,76 @@ func ListenUDP(bindAddr string, bindPort int) (l *UDPListener, err error) {
 
 			if !fakeConn.IsAccepted() && !fakeConn.isNotified() {
 				select {
+				case <-l.closeCh:
+					return
 				case l.acceptCh <- fakeConn:
 					fakeConn.setNotified(true)
 				default:
 				}
 			}
 		}
-	}()
+	})
 
 	// for writing
-	go func() {
+	l.wg.Go(func() {
 		for {
-			packet, ok := <-l.writeCh
-			if !ok {
+			select {
+			case <-l.closeCh:
 				return
+			default:
 			}
 
-			if addr, ok := packet.RemoteAddr.(*net.UDPAddr); ok {
-				if _, err := readConn.WriteToUDP(packet.Buf, addr); err != nil {
-					pool.PutBuf(packet.Buf)
-					if errors.Is(err, net.ErrClosed) {
-						return
-					}
-					continue
+			select {
+			case <-l.closeCh:
+				return
+			case packet, ok := <-l.writeCh:
+				if !ok {
+					return
 				}
+
+				if addr, ok := packet.RemoteAddr.(*net.UDPAddr); ok {
+					if _, err := readConn.WriteToUDP(packet.Buf, addr); err != nil {
+						pool.PutBuf(packet.Buf)
+						if errors.Is(err, net.ErrClosed) {
+							l.signalClose()
+							return
+						}
+						continue
+					}
+				}
+				pool.PutBuf(packet.Buf)
 			}
-			pool.PutBuf(packet.Buf)
 		}
-	}()
+	})
 
 	return
 }
 
-func (l *UDPListener) writeUDPPacket(packet *UDPPacket) (err error) {
-	defer func() {
-		if errRet := recover(); errRet != nil {
-			err = fmt.Errorf("udp write closed listener")
-		}
-	}()
-	l.writeCh <- packet
-	return
+func (l *UDPListener) writeUDPPacket(packet *UDPPacket) error {
+	if l == nil {
+		return fmt.Errorf("udp write nil listener")
+	}
+	l.writeMu.RLock()
+	defer l.writeMu.RUnlock()
+
+	select {
+	case <-l.closeCh:
+		return fmt.Errorf("udp write closed listener")
+	default:
+	}
+
+	select {
+	case <-l.closeCh:
+		return fmt.Errorf("udp write closed listener")
+	case l.writeCh <- packet:
+		return nil
+	}
 }
 
 func (l *UDPListener) WriteMsg(buf []byte, remoteAddr *net.UDPAddr) (err error) {
+	if l == nil {
+		return fmt.Errorf("udp write nil listener")
+	}
 	// only set remote addr here
 	packetBuf := pool.GetBuf(len(buf))
 	copy(packetBuf, buf)
@@ -362,49 +407,83 @@ func (l *UDPListener) WriteMsg(buf []byte, remoteAddr *net.UDPAddr) (err error) 
 }
 
 func (l *UDPListener) Accept() (net.Conn, error) {
-	conn, ok := <-l.acceptCh
-	if !ok {
+	if l == nil {
+		return nil, fmt.Errorf("udp listener is nil")
+	}
+	select {
+	case <-l.closeCh:
 		return nil, fmt.Errorf("channel for udp listener closed")
+	default:
 	}
-	if fc, ok := conn.(*FakeUDPConn); ok {
-		fc.markAccepted()
+
+	select {
+	case <-l.closeCh:
+		return nil, fmt.Errorf("channel for udp listener closed")
+	case conn, ok := <-l.acceptCh:
+		if !ok {
+			return nil, fmt.Errorf("channel for udp listener closed")
+		}
+		select {
+		case <-l.closeCh:
+			_ = conn.Close()
+			return nil, fmt.Errorf("channel for udp listener closed")
+		default:
+		}
+		if fc, ok := conn.(*FakeUDPConn); ok {
+			fc.markAccepted()
+		}
+		return conn, nil
 	}
-	return conn, nil
 }
 
 func (l *UDPListener) closeChannels() {
-	l.closeOnce.Do(func() {
-		close(l.acceptCh)
-		close(l.writeCh)
-	})
+	close(l.acceptCh)
+	for conn := range l.acceptCh {
+		_ = conn.Close()
+	}
+	close(l.writeCh)
+	for packet := range l.writeCh {
+		pool.PutBuf(packet.Buf)
+	}
 }
 
 func (l *UDPListener) Close() error {
-	l.mu.Lock()
-	if l.closeFlag {
-		l.mu.Unlock()
+	if l == nil {
 		return nil
 	}
-	l.closeFlag = true
-	conns := make([]*FakeUDPConn, 0, len(l.fakeConns))
-	for _, fc := range l.fakeConns {
-		conns = append(conns, fc)
-	}
-	l.fakeConns = make(map[string]*FakeUDPConn)
-	readConn := l.readConn
-	l.mu.Unlock()
+	l.closeOnce.Do(func() {
+		l.signalClose()
 
-	for _, fc := range conns {
-		_ = fc.Close()
-	}
-	if readConn != nil {
-		readConn.Close()
-	}
-	l.closeChannels()
+		l.mu.Lock()
+		l.closeFlag = true
+		conns := make([]*FakeUDPConn, 0, len(l.fakeConns))
+		for _, fc := range l.fakeConns {
+			conns = append(conns, fc)
+		}
+		l.fakeConns = make(map[string]*FakeUDPConn)
+		readConn := l.readConn
+		l.mu.Unlock()
+
+		for _, fc := range conns {
+			_ = fc.Close()
+		}
+		if readConn != nil {
+			_ = readConn.Close()
+		}
+
+		l.wg.Wait()
+
+		l.writeMu.Lock()
+		l.closeChannels()
+		l.writeMu.Unlock()
+	})
 	return nil
 }
 
 func (l *UDPListener) Addr() net.Addr {
+	if l == nil {
+		return nil
+	}
 	return l.addr
 }
 
