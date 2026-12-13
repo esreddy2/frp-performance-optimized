@@ -286,3 +286,114 @@ func TestStreamServerLifecycleAndConcurrency(t *testing.T) {
 		}
 	})
 }
+
+func TestStreamServerUDPTrafficConcurrentClose(t *testing.T) {
+	const (
+		iterations = 10
+		numClients = 4
+	)
+	payload := []byte("udp-flood")
+
+	for range iterations {
+		s := New(UDP, WithBindAddr("127.0.0.1"), WithBindPort(0))
+		require.NoError(t, s.Run())
+
+		addr := s.l.Addr().String()
+
+		// Confirm the UDP server is actively accepting and echoing before flooding.
+		probeConn, err := net.Dial("udp", addr)
+		require.NoError(t, err)
+		require.NoError(t, probeConn.SetDeadline(time.Now().Add(2*time.Second)))
+		_, err = rpc.WriteBytes(probeConn, payload)
+		require.NoError(t, err)
+		resp, err := rpc.ReadBytes(bufio.NewReader(probeConn))
+		require.NoError(t, err)
+		require.Equal(t, payload, resp)
+		_ = probeConn.Close()
+
+		stopFlood := make(chan struct{})
+		var startedWg sync.WaitGroup
+		var clientWg sync.WaitGroup
+		var writeCount atomic.Int64
+
+		for range numClients {
+			startedWg.Add(1)
+			clientWg.Go(func() {
+				conn, dialErr := net.Dial("udp", addr)
+				if dialErr != nil {
+					startedWg.Done()
+					t.Errorf("net.Dial(udp) failed: %v", dialErr)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+
+				_, writeErr := rpc.WriteBytes(conn, payload)
+				startedWg.Done()
+				if writeErr != nil {
+					return
+				}
+				writeCount.Add(1)
+
+				for {
+					select {
+					case <-stopFlood:
+						return
+					default:
+					}
+					if _, err := rpc.WriteBytes(conn, payload); err != nil {
+						return
+					}
+					writeCount.Add(1)
+				}
+			})
+		}
+
+		startedWg.Wait()
+		// Keep client packet flood active across concurrent s.Close() calls.
+		time.Sleep(2 * time.Millisecond)
+
+		var closeWg sync.WaitGroup
+		for range 2 {
+			closeWg.Go(func() {
+				if closeErr := s.Close(); closeErr != nil {
+					t.Errorf("s.Close() failed: %v", closeErr)
+				}
+			})
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			closeWg.Wait()
+			close(stopFlood)
+			close(closeDone)
+		}()
+
+		select {
+		case <-closeDone:
+		case <-time.After(3 * time.Second):
+			close(stopFlood)
+			clientWg.Wait()
+			t.Fatal("streamserver UDP Close() deadlocked under active traffic")
+		}
+
+		clientsDone := make(chan struct{})
+		go func() {
+			clientWg.Wait()
+			close(clientsDone)
+		}()
+
+		select {
+		case <-clientsDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("UDP flood clients did not exit in time")
+		}
+
+		require.Positive(t, writeCount.Load())
+		require.NoError(t, s.Close())
+
+		s.connsMu.Lock()
+		require.True(t, s.closed)
+		require.Empty(t, s.conns)
+		s.connsMu.Unlock()
+	}
+}
