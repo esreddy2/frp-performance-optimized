@@ -12,6 +12,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/mock/server"
 	"github.com/fatedier/frp/test/e2e/mock/server/httpserver"
 	"github.com/fatedier/frp/test/e2e/mock/server/streamserver"
+	"github.com/fatedier/frp/test/e2e/mock/server/stunserver"
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
@@ -21,22 +22,29 @@ const (
 	UDSEchoServerPort    = "UDSEchoServerPort"
 	UDSEchoServerAddr    = "UDSEchoServerAddr"
 	HTTPSimpleServerPort = "HTTPSimpleServerPort"
+	STUNServerPort       = "STUNServerPort"
 )
 
 type MockServers struct {
-	portAllocator    *port.Allocator
-	udsIndex         int
-	mu               sync.Mutex
-	started          bool
-	closed           bool
-	closeOnce        sync.Once
-	tcpEchoServer    server.Server
-	udpEchoServer    server.Server
-	udsEchoServer    server.Server
-	httpSimpleServer server.Server
+	portAllocator     *port.Allocator
+	udsIndex          int
+	stunPrimaryPort   int
+	stunAlternatePort int
+	mu                sync.Mutex
+	started           bool
+	closed            bool
+	closeOnce         sync.Once
+	tcpEchoServer     server.Server
+	udpEchoServer     server.Server
+	udsEchoServer     server.Server
+	httpSimpleServer  server.Server
+	stunServer        *stunserver.Server
 }
 
 func NewMockServers(portAllocator *port.Allocator) *MockServers {
+	if portAllocator == nil {
+		return &MockServers{}
+	}
 	s := &MockServers{portAllocator: portAllocator}
 	tcpPort := portAllocator.Get()
 	udpPort := portAllocator.Get()
@@ -53,6 +61,13 @@ func NewMockServers(portAllocator *port.Allocator) *MockServers {
 	udsAddr := fmt.Sprintf("%s/frp_echo_server_%d.sock", os.TempDir(), s.udsIndex)
 	_ = os.Remove(udsAddr)
 	s.udsEchoServer = streamserver.New(streamserver.Unix, streamserver.WithBindAddr(udsAddr))
+
+	s.stunPrimaryPort = portAllocator.Get()
+	s.stunAlternatePort = portAllocator.Get()
+	s.stunServer = stunserver.New(
+		stunserver.WithBindPort(s.stunPrimaryPort),
+		stunserver.WithAlternatePort(s.stunAlternatePort),
+	)
 	return s
 }
 
@@ -70,7 +85,7 @@ func (m *MockServers) Run() error {
 	if m.started {
 		return errors.New("mock servers already started")
 	}
-	if m.tcpEchoServer == nil || m.udpEchoServer == nil || m.udsEchoServer == nil || m.httpSimpleServer == nil {
+	if m.tcpEchoServer == nil || m.udpEchoServer == nil || m.udsEchoServer == nil || m.httpSimpleServer == nil || m.stunServer == nil {
 		return errors.New("mock servers not initialized")
 	}
 
@@ -80,6 +95,7 @@ func (m *MockServers) Run() error {
 		m.udpEchoServer,
 		m.udsEchoServer,
 		m.httpSimpleServer,
+		m.stunServer,
 	}
 	started := make([]server.Server, 0, len(servers))
 	for _, s := range servers {
@@ -119,8 +135,21 @@ func (m *MockServers) Close() {
 		if m.httpSimpleServer != nil {
 			_ = m.httpSimpleServer.Close()
 		}
+		primaryPort := m.stunPrimaryPort
+		alternatePort := m.stunAlternatePort
+		if m.stunServer != nil {
+			_ = m.stunServer.Close()
+			if primaryPort <= 0 {
+				primaryPort = m.stunServer.BindPort()
+			}
+			if alternatePort <= 0 {
+				alternatePort = m.stunServer.AlternatePort()
+			}
+		}
 		if m.portAllocator != nil {
 			m.portAllocator.Release(m.udsIndex)
+			m.portAllocator.Release(primaryPort)
+			m.portAllocator.Release(alternatePort)
 		}
 	})
 }
@@ -151,6 +180,11 @@ func (m *MockServers) GetTemplateParams() map[string]any {
 	}
 	if m.httpSimpleServer != nil {
 		ret[HTTPSimpleServerPort] = m.httpSimpleServer.BindPort()
+	}
+	if m.stunServer != nil {
+		if port := m.stunServer.BindPort(); port > 0 {
+			ret[STUNServerPort] = port
+		}
 	}
 	return ret
 }

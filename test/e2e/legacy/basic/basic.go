@@ -305,12 +305,11 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 				case "xtcp":
 					localPortName = framework.TCPEchoServerPort
 					protocol = "tcp"
-					// xtcp depends on a reachable STUN server for NAT traversal;
-					// external public STUN servers are unreliable in CI, so gate
-					// execution on an explicit FRP_E2E_STUN_SERVER override.
 					stunServer := os.Getenv("FRP_E2E_STUN_SERVER")
 					if stunServer == "" {
-						ginkgo.Skip("xtcp requires a reachable STUN server; set FRP_E2E_STUN_SERVER=<host:port> to enable this test")
+						stunPort := f.PortByName(framework.STUNServerPort)
+						framework.ExpectTrue(stunPort > 0, "STUN server port must be allocated")
+						stunServer = fmt.Sprintf("127.0.0.1:%d", stunPort)
 					}
 					stunConf := fmt.Sprintf("\nnat_hole_stun_server = %s", stunServer)
 					clientServerConf.WriteString(stunConf)

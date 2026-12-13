@@ -18,7 +18,7 @@ ROOT=$(unset CDPATH && cd "$(dirname "$SCRIPT")/.." && pwd)
 # The Ginkgo CLI version must match the ginkgo library version pinned in
 # go.mod, otherwise Ginkgo prints a version-mismatch warning and may
 # misparse flags. Update this alongside any ginkgo dependency bump.
-ginkgoVersion="v2.23.4"
+ginkgoVersion="v2.34.0"
 
 # Ensure the Ginkgo CLI is available; install it if it is not.
 if ! command -v ginkgo >/dev/null 2>&1; then
