@@ -67,23 +67,91 @@ func TestStreamServerConnectionTrackingAndGracefulClose(t *testing.T) {
 }
 
 func TestStreamServerUDPAndCustomHandler(t *testing.T) {
-	// Verify WithRespContent option
-	fixedContent := []byte("fixed response")
-	s := New(TCP, WithBindPort(0), WithRespContent(fixedContent))
-	require.NoError(t, s.Run())
-	defer s.Close()
+	t.Run("TCP WithRespContent", func(t *testing.T) {
+		fixedContent := []byte("fixed response")
+		s := New(TCP, WithBindPort(0), WithRespContent(fixedContent))
+		require.NoError(t, s.Run())
+		defer s.Close()
 
-	addr := s.l.Addr().String()
-	conn, err := net.Dial("tcp", addr)
-	require.NoError(t, err)
-	defer conn.Close()
+		addr := net.JoinHostPort(s.BindAddr(), strconv.Itoa(s.BindPort()))
+		conn, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		defer conn.Close()
 
-	_, err = rpc.WriteBytes(conn, []byte("ignored request"))
-	require.NoError(t, err)
+		_, err = rpc.WriteBytes(conn, []byte("ignored request"))
+		require.NoError(t, err)
 
-	resp, err := rpc.ReadBytes(conn)
-	require.NoError(t, err)
-	require.Equal(t, fixedContent, resp)
+		resp, err := rpc.ReadBytes(conn)
+		require.NoError(t, err)
+		require.Equal(t, fixedContent, resp)
+	})
+
+	t.Run("UDP WithRespContent", func(t *testing.T) {
+		fixedContent := []byte("fixed udp response")
+		s := New(UDP, WithBindAddr("127.0.0.1"), WithBindPort(0), WithRespContent(fixedContent))
+		require.NoError(t, s.Run())
+		defer s.Close()
+
+		require.Positive(t, s.BindPort())
+		conn, err := net.Dial("udp", net.JoinHostPort(s.BindAddr(), strconv.Itoa(s.BindPort())))
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+
+		_, err = rpc.WriteBytes(conn, []byte("ignored udp request"))
+		require.NoError(t, err)
+
+		resp, err := rpc.ReadBytes(bufio.NewReader(conn))
+		require.NoError(t, err)
+		require.Equal(t, fixedContent, resp)
+	})
+
+	t.Run("WithCustomHandler TCP and UDP", func(t *testing.T) {
+		for _, netType := range []Type{TCP, UDP} {
+			t.Run(string(netType), func(t *testing.T) {
+				var called atomic.Int32
+				custom := WithCustomHandler(func(c net.Conn) {
+					defer c.Close()
+					called.Add(1)
+					buf := make([]byte, 32)
+					n, err := c.Read(buf)
+					if err != nil {
+						return
+					}
+					_, _ = c.Write(append([]byte("custom:"), buf[:n]...))
+				})
+				s := New(netType, WithBindAddr("127.0.0.1"), WithBindPort(0), custom)
+				require.NoError(t, s.Run())
+				defer s.Close()
+
+				require.Positive(t, s.BindPort())
+				conn, err := net.Dial(string(netType), net.JoinHostPort(s.BindAddr(), strconv.Itoa(s.BindPort())))
+				require.NoError(t, err)
+				defer conn.Close()
+				require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+
+				_, err = conn.Write([]byte("ping"))
+				require.NoError(t, err)
+
+				got := make([]byte, 64)
+				n, err := conn.Read(got)
+				require.NoError(t, err)
+				require.Equal(t, "custom:ping", string(got[:n]))
+				require.Equal(t, int32(1), called.Load())
+			})
+		}
+	})
+
+	t.Run("nil option and option returning nil do not panic", func(t *testing.T) {
+		var s *Server
+		require.NotPanics(t, func() {
+			s = New(TCP, nil, func(*Server) *Server { return nil }, WithBindPort(0))
+		})
+		require.NotNil(t, s)
+		require.NoError(t, s.Run())
+		defer s.Close()
+		require.Positive(t, s.BindPort())
+	})
 }
 
 func TestStreamServerBindAddrAndPort(t *testing.T) {

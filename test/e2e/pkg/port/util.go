@@ -45,7 +45,7 @@ func unmarshalFromName(name string) (*nameBuilder, error) {
 
 func (builder *nameBuilder) String() string {
 	name := fmt.Sprintf("Port%s%s", NameDelimiter, builder.name)
-	if builder.rangePortFrom > 0 && builder.rangePortTo > 0 && builder.rangePortTo > builder.rangePortFrom {
+	if builder.rangePortFrom > 0 && builder.rangePortTo > 0 && builder.rangePortTo >= builder.rangePortFrom {
 		name += fmt.Sprintf("%s%d%s%d", NameDelimiter, builder.rangePortFrom, NameDelimiter, builder.rangePortTo)
 	}
 	return name

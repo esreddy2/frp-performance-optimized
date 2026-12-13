@@ -649,4 +649,83 @@ func TestSTUNServerConcurrency(t *testing.T) {
 			require.NoError(t, s.Close())
 		}
 	})
+
+	t.Run("nil_options_and_attributes_and_concurrent_close_under_traffic", func(t *testing.T) {
+		var s *Server
+		require.NotPanics(t, func() {
+			s = New(nil, func(*Server) *Server { return nil }, WithBindAddr("127.0.0.1"), WithBindPort(0), WithAlternatePort(0))
+		})
+		require.NotNil(t, s)
+		require.NoError(t, s.Run())
+
+		clientConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		require.NoError(t, err)
+		defer func() { _ = clientConn.Close() }()
+
+		// Multiple attributes: zero-length attribute (0x8022, len=0) + comprehension-required CHANGE-REQUEST (0x0003, len=4).
+		// Intentional mock behavior: stunserver ignores unknown attributes (including 0x0003) and replies with 0x0101 Binding Success.
+		attrs := make([]byte, 0, 12)
+		attrs = append(attrs, 0x80, 0x22, 0x00, 0x00)             // zero-length SOFTWARE attribute
+		attrs = append(attrs, 0x00, 0x03, 0x00, 0x04, 0, 0, 0, 6) // CHANGE-REQUEST (change IP + port)
+		txID := [stunTransactionIDSize]byte{0x10, 0x20, 0x30, 0x40, 1, 2, 3, 4, 5, 6, 7, 8}
+		req := buildRawBindingRequest(txID, attrs)
+
+		primaryAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: s.BindPort()}
+		altAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: s.AlternatePort()}
+		_, err = clientConn.WriteToUDP(req, primaryAddr)
+		require.NoError(t, err)
+
+		buf := make([]byte, 1024)
+		require.NoError(t, clientConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		n, _, err := clientConn.ReadFromUDP(buf)
+		require.NoError(t, err)
+		msgType, respTxID, parsedAttrs := parseRawResponse(t, buf[:n])
+		require.Equal(t, stunBindingSuccess, msgType)
+		require.Equal(t, txID, respTxID)
+		require.Contains(t, parsedAttrs, stunAttrXORMappedAddress)
+		require.Contains(t, parsedAttrs, stunAttrOtherAddress)
+
+		// Active dual-socket traffic while concurrent Close() executes.
+		stopSend := make(chan struct{})
+		var sendWG sync.WaitGroup
+		for _, target := range []*net.UDPAddr{primaryAddr, altAddr} {
+			sendWG.Go(func() {
+				c, dialErr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+				if dialErr != nil {
+					return
+				}
+				defer func() { _ = c.Close() }()
+				for {
+					select {
+					case <-stopSend:
+						return
+					default:
+						_, _ = c.WriteToUDP(req, target)
+					}
+				}
+			})
+		}
+
+		time.Sleep(5 * time.Millisecond)
+		var closeWG sync.WaitGroup
+		for range 3 {
+			closeWG.Go(func() {
+				_ = s.Close()
+			})
+		}
+		closeDone := make(chan struct{})
+		go func() {
+			closeWG.Wait()
+			close(stopSend)
+			sendWG.Wait()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(3 * time.Second):
+			close(stopSend)
+			sendWG.Wait()
+			t.Fatal("STUNServer Close() deadlocked under active dual-socket traffic")
+		}
+	})
 }

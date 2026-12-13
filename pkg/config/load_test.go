@@ -16,12 +16,14 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	toml "github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -1466,4 +1468,113 @@ func TestLoadConfigureYAMLAndJSONAnnotationQualifiedNames(t *testing.T) {
 			require.Equal(t, yamlServerErr.Error(), jsonServerErr.Error())
 		})
 	}
+}
+
+func TestTOMLEnable0RttDecodingVariants(t *testing.T) {
+	t.Run("accepts enable0Rtt and enable0RTT case-insensitively", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			toml string
+		}{
+			{
+				name: "canonical camelCase enable0Rtt",
+				toml: "serverPort = 7000\ntransport.protocol = \"quic\"\ntransport.quic.enable0Rtt = true\n",
+			},
+			{
+				name: "uppercase enable0RTT",
+				toml: "serverPort = 7000\ntransport.protocol = \"quic\"\ntransport.quic.enable0RTT = true\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var cfg v1.ClientConfig
+				require.NoError(t, LoadConfigure([]byte(tc.toml), &cfg, true, "toml"))
+				require.NotNil(t, cfg.Transport.QUIC.Enable0RTT)
+				require.True(t, *cfg.Transport.QUIC.Enable0RTT)
+			})
+		}
+	})
+
+	t.Run("rejects unknown 0rtt spelling variants under strict=true", func(t *testing.T) {
+		for _, key := range []string{"enableZeroRtt", "enable_0rtt"} {
+			t.Run(key, func(t *testing.T) {
+				raw := fmt.Sprintf("serverPort = 7000\ntransport.protocol = \"quic\"\ntransport.quic.%s = true\n", key)
+				var cfg v1.ClientConfig
+				err := LoadConfigure([]byte(raw), &cfg, true, "toml")
+				require.ErrorContains(t, err, "unknown field")
+			})
+		}
+	})
+}
+
+func TestLoadAdditionalClientConfigsAndFormatTOMLError(t *testing.T) {
+	t.Run("missing path returns empty without error", func(t *testing.T) {
+		dir := t.TempDir()
+		proxies, visitors, err := LoadAdditionalClientConfigs([]string{filepath.Join(dir, "nonexistent-*.toml")}, false, true)
+		require.NoError(t, err)
+		require.Empty(t, proxies)
+		require.Empty(t, visitors)
+	})
+
+	t.Run("invalid glob syntax returns error", func(t *testing.T) {
+		_, _, err := LoadAdditionalClientConfigs([]string{"["}, false, true)
+		require.Error(t, err)
+	})
+
+	t.Run("glob with invalid config returns error", func(t *testing.T) {
+		dir := t.TempDir()
+		badFile := filepath.Join(dir, "bad.toml")
+		require.NoError(t, os.WriteFile(badFile, []byte("[[proxies]]\nunknownField = 1\n"), 0o600))
+
+		_, _, err := LoadAdditionalClientConfigs([]string{filepath.Join(dir, "*.toml")}, false, true)
+		require.ErrorContains(t, err, "load additional config from")
+	})
+
+	t.Run("directory entry is skipped and glob with valid proxy and visitor succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		goodFile := filepath.Join(dir, "good.toml")
+		require.NoError(t, os.WriteFile(goodFile, []byte(`
+[[proxies]]
+name = "p-inc"
+type = "tcp"
+localPort = 22
+
+[[visitors]]
+name = "v-inc"
+type = "stcp"
+serverName = "s1"
+bindPort = 6000
+`), 0o600))
+
+		// Passing a directory path directly skips the directory entry without error.
+		pDir, vDir, err := LoadAdditionalClientConfigs([]string{dir}, false, true)
+		require.NoError(t, err)
+		require.Empty(t, pDir)
+		require.Empty(t, vDir)
+
+		proxies, visitors, err := LoadAdditionalClientConfigs([]string{filepath.Join(dir, "*.toml")}, false, true)
+		require.NoError(t, err)
+		require.Len(t, proxies, 1)
+		require.Len(t, visitors, 1)
+	})
+
+	t.Run("formatTOMLError handles DecodeError, StrictMissingError, and generic error", func(t *testing.T) {
+		var dst map[string]any
+		err := LoadConfigure([]byte("invalid = [1, 2\n"), &dst, true, "toml")
+		require.ErrorContains(t, err, "toml: line")
+
+		type strictStruct struct {
+			Known string `toml:"known"`
+		}
+		var s strictStruct
+		dec := toml.NewDecoder(strings.NewReader("unknown = 1\n"))
+		dec.DisallowUnknownFields()
+		strictErr := dec.Decode(&s)
+		require.Error(t, strictErr)
+		var sme *toml.StrictMissingError
+		require.ErrorAs(t, strictErr, &sme)
+		require.ErrorContains(t, formatTOMLError(strictErr), "toml: line 1, column 1")
+
+		generic := errors.New("generic toml failure")
+		require.Equal(t, generic, formatTOMLError(generic))
+	})
 }

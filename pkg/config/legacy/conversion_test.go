@@ -261,3 +261,34 @@ local_port = 8090
 		require.NotEmpty(v1Vis.GetBaseConfig().Name)
 	}
 }
+
+func TestLegacyINIQUICEnable0RTTConversion(t *testing.T) {
+	require := require.New(t)
+
+	clientIni := []byte(`
+[common]
+server_addr = 127.0.0.1
+server_port = 7000
+protocol = quic
+quic_enable_0rtt = true
+`)
+	clientLegacy, err := UnmarshalClientConfFromIni(clientIni)
+	require.NoError(err)
+	require.True(clientLegacy.QUICEnable0RTT)
+	v1Client := Convert_ClientCommonConf_To_v1(&clientLegacy)
+	require.NotNil(v1Client.Transport.QUIC.Enable0RTT)
+	require.True(*v1Client.Transport.QUIC.Enable0RTT)
+
+	serverIni := []byte(`
+[common]
+bind_port = 7000
+quic_bind_port = 7001
+quic_enable_0rtt = true
+`)
+	serverLegacy, err := UnmarshalServerConfFromIni(serverIni)
+	require.NoError(err)
+	require.True(serverLegacy.QUICEnable0RTT)
+	v1Server := Convert_ServerCommonConf_To_v1(&serverLegacy)
+	require.NotNil(v1Server.Transport.QUIC.Enable0RTT)
+	require.True(*v1Server.Transport.QUIC.Enable0RTT)
+}

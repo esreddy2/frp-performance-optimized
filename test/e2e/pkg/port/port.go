@@ -26,6 +26,9 @@ func NewAllocator(from int, to int, mod int, index int) *Allocator {
 		reserved: sets.New[int](),
 		used:     sets.New[int](),
 	}
+	if from < 1 {
+		from = 1
+	}
 	if mod <= 0 || from > to || index < 0 || index >= mod {
 		return pa
 	}

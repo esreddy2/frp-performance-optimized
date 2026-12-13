@@ -133,6 +133,7 @@ func (f *Framework) AfterEach() {
 	for _, s := range f.servers {
 		s.Close()
 	}
+	f.servers = nil
 
 	// clean directory
 	os.RemoveAll(f.TempDirectory)
@@ -199,6 +200,14 @@ func (f *Framework) RenderTemplates(templates []string) (outs []string, ports ma
 	if err != nil {
 		return
 	}
+	allocated := ports
+	defer func() {
+		if err != nil {
+			for _, p := range allocated {
+				f.portAllocator.Release(p)
+			}
+		}
+	}()
 
 	params := f.mockServers.GetTemplateParams()
 	for name, port := range ports {
@@ -210,7 +219,8 @@ func (f *Framework) RenderTemplates(templates []string) (outs []string, ports ma
 	}
 
 	for _, t := range templates {
-		tmpl, err := template.New("frp-e2e").Parse(t)
+		var tmpl *template.Template
+		tmpl, err = template.New("frp-e2e").Parse(t)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -243,11 +253,11 @@ func (f *Framework) AllocConsecutivePorts(count int) []int {
 
 func (f *Framework) RunServer(portName string, s server.Server) {
 	f.servers = append(f.servers, s)
+	err := s.Run()
+	ExpectNoError(err, "RunServer: with PortName %s", portName)
 	if s.BindPort() > 0 && portName != "" {
 		f.usedPorts[portName] = s.BindPort()
 	}
-	err := s.Run()
-	ExpectNoError(err, "RunServer: with PortName %s", portName)
 }
 
 func (f *Framework) SetEnvs(envs []string) {

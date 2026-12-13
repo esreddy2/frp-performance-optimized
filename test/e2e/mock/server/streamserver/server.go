@@ -46,7 +46,12 @@ func New(netType Type, options ...Option) *Server {
 	s.handler = s.handle
 
 	for _, option := range options {
-		s = option(s)
+		if option == nil {
+			continue
+		}
+		if updated := option(s); updated != nil {
+			s = updated
+		}
 	}
 	return s
 }
@@ -185,6 +190,12 @@ func (s *Server) initListener() error {
 		return fmt.Errorf("listener is nil for server type: %s", s.netType)
 	}
 	s.l = l
+	switch addr := l.Addr().(type) {
+	case *net.TCPAddr:
+		s.bindPort = addr.Port
+	case *net.UDPAddr:
+		s.bindPort = addr.Port
+	}
 	return nil
 }
 
@@ -212,6 +223,8 @@ func (s *Server) BindAddr() string {
 	if s == nil {
 		return ""
 	}
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
 	return s.bindAddr
 }
 
@@ -219,5 +232,7 @@ func (s *Server) BindPort() int {
 	if s == nil {
 		return 0
 	}
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
 	return s.bindPort
 }

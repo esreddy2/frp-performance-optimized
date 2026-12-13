@@ -366,3 +366,78 @@ func TestConcurrentGetConsecutive(t *testing.T) {
 		}
 	}
 }
+
+func TestSinglePortRangeAndAllocatorLowerBound(t *testing.T) {
+	t.Run("WithRangePorts equal bounds in multi-port allocator", func(t *testing.T) {
+		probePorts := NewAllocator(41200, 41250, 1, 0).GetConsecutive(3)
+		require.Len(t, probePorts, 3)
+
+		target := probePorts[1]
+		pa := NewAllocator(probePorts[0], probePorts[2], 1, 0)
+		name := GenName("single", WithRangePorts(target, target))
+		require.Equal(t, fmt.Sprintf("Port_single_%d_%d", target, target), name)
+
+		got := pa.GetByName(name)
+		require.Equal(t, target, got)
+		require.Zero(t, pa.GetByName(name))
+	})
+
+	t.Run("invalid toPort name format", func(t *testing.T) {
+		pa := NewAllocator(41260, 41265, 1, 0)
+		require.Zero(t, pa.GetByName("Port_test_41260_bad"))
+	})
+
+	t.Run("from <= 0 never reserves or returns port 0", func(t *testing.T) {
+		paEmpty := NewAllocator(0, 0, 1, 0)
+		require.Empty(t, paEmpty.reserved)
+		require.Zero(t, paEmpty.Get())
+
+		paNeg := NewAllocator(-5, 0, 1, 0)
+		require.Empty(t, paNeg.reserved)
+		require.Zero(t, paNeg.Get())
+
+		paLow := NewAllocator(-2, 5, 1, 0)
+		require.False(t, paLow.reserved.Has(0))
+		require.False(t, paLow.reserved.Has(-1))
+		require.False(t, paLow.reserved.Has(-2))
+		for p := range paLow.reserved {
+			require.GreaterOrEqual(t, p, 1)
+		}
+	})
+
+	t.Run("GetConsecutive(4) under mod > 1", func(t *testing.T) {
+		pa := NewAllocator(41300, 41331, 2, 0)
+		ports := pa.GetConsecutive(defaultBlockSize)
+		require.Len(t, ports, defaultBlockSize)
+		for i := 1; i < len(ports); i++ {
+			require.Equal(t, ports[i-1]+1, ports[i])
+		}
+		require.Nil(t, pa.GetConsecutive(defaultBlockSize+1))
+	})
+
+	t.Run("concurrent Get, GetConsecutive(4), and Release", func(t *testing.T) {
+		pa := NewAllocator(41400, 41599, 1, 0)
+		const workers = 12
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				for range 5 {
+					if idx%2 == 0 {
+						p := pa.Get()
+						if p > 0 {
+							pa.Release(p)
+						}
+					} else {
+						ps := pa.GetConsecutive(defaultBlockSize)
+						for _, p := range ps {
+							pa.Release(p)
+						}
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+	})
+}

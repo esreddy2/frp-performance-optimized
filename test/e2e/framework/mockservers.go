@@ -49,6 +49,16 @@ func NewMockServers(portAllocator *port.Allocator) *MockServers {
 	tcpPort := portAllocator.Get()
 	udpPort := portAllocator.Get()
 	httpPort := portAllocator.Get()
+	udsIndex := portAllocator.Get()
+	stunPrimaryPort := portAllocator.Get()
+	stunAlternatePort := portAllocator.Get()
+	if tcpPort <= 0 || udpPort <= 0 || httpPort <= 0 || udsIndex <= 0 || stunPrimaryPort <= 0 || stunAlternatePort <= 0 {
+		for _, p := range []int{tcpPort, udpPort, httpPort, udsIndex, stunPrimaryPort, stunAlternatePort} {
+			portAllocator.Release(p)
+		}
+		return s
+	}
+
 	s.tcpEchoServer = streamserver.New(streamserver.TCP, streamserver.WithBindPort(tcpPort))
 	s.udpEchoServer = streamserver.New(streamserver.UDP, streamserver.WithBindPort(udpPort))
 	s.httpSimpleServer = httpserver.New(httpserver.WithBindPort(httpPort),
@@ -57,13 +67,13 @@ func NewMockServers(portAllocator *port.Allocator) *MockServers {
 		})),
 	)
 
-	s.udsIndex = portAllocator.Get()
+	s.udsIndex = udsIndex
 	udsAddr := fmt.Sprintf("%s/frp_echo_server_%d.sock", os.TempDir(), s.udsIndex)
 	_ = os.Remove(udsAddr)
 	s.udsEchoServer = streamserver.New(streamserver.Unix, streamserver.WithBindAddr(udsAddr))
 
-	s.stunPrimaryPort = portAllocator.Get()
-	s.stunAlternatePort = portAllocator.Get()
+	s.stunPrimaryPort = stunPrimaryPort
+	s.stunAlternatePort = stunAlternatePort
 	s.stunServer = stunserver.New(
 		stunserver.WithBindPort(s.stunPrimaryPort),
 		stunserver.WithAlternatePort(s.stunAlternatePort),
