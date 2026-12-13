@@ -114,6 +114,9 @@ func (c *FakeUDPConn) putPacket(content []byte) {
 
 func (c *FakeUDPConn) Read(b []byte) (n int, err error) {
 	if len(b) == 0 {
+		if c.IsClosed() {
+			return 0, io.EOF
+		}
 		return 0, nil
 	}
 
@@ -179,6 +182,9 @@ func (c *FakeUDPConn) Close() error {
 	if !c.closeFlag {
 		c.closeFlag = true
 		close(c.packets)
+		for pkt := range c.packets {
+			pool.PutBuf(pkt)
+		}
 	}
 	c.stopIdleTimer()
 	c.mu.Unlock()

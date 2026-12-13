@@ -264,6 +264,9 @@ func (rw *V2BinaryUDPPacketReadWriter) ReadMsgInto(out Message) error {
 		return err
 	}
 	if packetOut, ok := out.(*UDPPacket); ok {
+		if packetOut == nil {
+			return fmt.Errorf("nil UDP packet target")
+		}
 		if !isV2MessageType(frame, V2TypeUDPPacketBinary) {
 			return unexpectedV2UDPPacketType(frame)
 		}

@@ -21,6 +21,129 @@ import (
 	"github.com/fatedier/frp/pkg/proto/wire"
 )
 
+func TestUDPPacketBinaryReadMsgIntoNilTargets(t *testing.T) {
+	var typedNil *UDPPacket
+	pkt := &UDPPacket{
+		Content:    []byte("hello"),
+		RemoteAddr: &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 54321},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		writeMsg  Message
+		out       Message
+		wantError string
+	}{
+		{
+			name:      "typed-nil UDPPacket on binary UDP frame",
+			writeMsg:  pkt,
+			out:       typedNil,
+			wantError: "nil UDP packet target",
+		},
+		{
+			name:      "typed-nil UDPPacket on non-UDP frame",
+			writeMsg:  &Ping{Timestamp: 1},
+			out:       typedNil,
+			wantError: "nil UDP packet target",
+		},
+		{
+			name:      "untyped nil on binary UDP frame",
+			writeMsg:  pkt,
+			out:       nil,
+			wantError: "message target must be a pointer",
+		},
+		{
+			name:      "untyped nil on non-UDP frame",
+			writeMsg:  &Ping{Timestamp: 2},
+			out:       nil,
+			wantError: "message target must be a pointer",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			rw := NewV2BinaryUDPPacketReadWriter(&buf)
+			require.NoError(t, rw.WriteMsg(tc.writeMsg))
+			err := rw.ReadMsgInto(tc.out)
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
+func TestUDPPacketBinaryInvalidLocalAddrAndFrameErrors(t *testing.T) {
+	validRemote := &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 54321}
+
+	// Invalid LocalAddr on encode
+	_, err := EncodeUDPPacketBinary(&UDPPacket{
+		LocalAddr:  &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1234, Zone: "bad"},
+		RemoteAddr: validRemote,
+	})
+	require.ErrorContains(t, err, "local address")
+
+	_, err = EncodeUDPPacketBinaryPayload(&UDPPacket{
+		LocalAddr:  &net.UDPAddr{IP: net.IP{1, 2, 3}, Port: 1234},
+		RemoteAddr: validRemote,
+	})
+	require.ErrorContains(t, err, "local address")
+
+	// Invalid LocalAddr on decode (udpPacketFlagLocalAddr | udpPacketFlagRemoteAddr with unknown family 9)
+	_, err = DecodeUDPPacketBinary([]byte{udpPacketFlagLocalAddr | udpPacketFlagRemoteAddr, 9, 0, 0})
+	require.ErrorContains(t, err, "local address")
+
+	// ReadMsg fallback for non-UDP message
+	var pingBuf bytes.Buffer
+	rwPing := NewV2BinaryUDPPacketReadWriter(&pingBuf)
+	require.NoError(t, rwPing.WriteMsg(&Ping{Timestamp: 77}))
+	gotMsg, err := rwPing.ReadMsg()
+	require.NoError(t, err)
+	gotPing, ok := gotMsg.(*Ping)
+	require.True(t, ok)
+	require.Equal(t, int64(77), gotPing.Timestamp)
+
+	// Malformed / short / unknown wire.Frame errors for ReadMsgInto(&UDPPacket{}) and ReadMsg()
+	for _, tc := range []struct {
+		name      string
+		frame     *wire.Frame
+		wantError string
+	}{
+		{
+			name:      "non-message frame type",
+			frame:     &wire.Frame{Type: wire.FrameTypeClientHello, Payload: []byte("{}")},
+			wantError: "unexpected frame type",
+		},
+		{
+			name:      "short message payload",
+			frame:     &wire.Frame{Type: wire.FrameTypeMessage, Payload: []byte{0x01}},
+			wantError: "message frame payload too short",
+		},
+		{
+			name:      "unknown message type id",
+			frame:     &wire.Frame{Type: wire.FrameTypeMessage, Payload: []byte{0xff, 0xfe, '{', '}'}},
+			wantError: "unknown message type",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			require.NoError(t, wire.NewConn(&buf).WriteFrame(tc.frame))
+			rw := NewV2BinaryUDPPacketReadWriter(&buf)
+			require.ErrorContains(t, rw.ReadMsgInto(&UDPPacket{}), tc.wantError)
+
+			var buf2 bytes.Buffer
+			require.NoError(t, wire.NewConn(&buf2).WriteFrame(tc.frame))
+			rw2 := NewV2BinaryUDPPacketReadWriter(&buf2)
+			_, err := rw2.ReadMsg()
+			require.Error(t, err)
+		})
+	}
+
+	// Direct decodeV2BinaryUDPPacketFrame error branches
+	_, err = decodeV2BinaryUDPPacketFrame(&wire.Frame{Type: wire.FrameTypeServerHello, Payload: []byte("{}")})
+	require.ErrorContains(t, err, "unexpected frame type")
+	_, err = decodeV2BinaryUDPPacketFrame(&wire.Frame{Type: wire.FrameTypeMessage, Payload: []byte{0x01}})
+	require.ErrorContains(t, err, "payload too short")
+	_, err = decodeV2BinaryUDPPacketFrame(&wire.Frame{Type: wire.FrameTypeMessage, Payload: []byte{0x00, 0x0b, '{', '}'}})
+	require.ErrorContains(t, err, "unexpected UDP packet message type")
+}
+
 func TestUDPPacketBinaryRoundTrip(t *testing.T) {
 	payload := bytes.Repeat([]byte{0xa5}, 1472)
 	in := &UDPPacket{

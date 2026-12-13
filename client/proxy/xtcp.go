@@ -147,6 +147,8 @@ func readNatHoleSid(conn net.Conn, wireProtocol string) (*msg.NatHoleSid, error)
 	return &natHoleSidMsg, nil
 }
 
+var newYamuxServer = fmux.Server
+
 func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) {
 	xl := pxy.xl
 	listenConn.Close()
@@ -168,12 +170,17 @@ func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, s
 	fmuxCfg.KeepAliveInterval = 10 * time.Second
 	fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
 	fmuxCfg.LogOutput = io.Discard
-	session, err := fmux.Server(remote, fmuxCfg)
+	session, err := newYamuxServer(remote, fmuxCfg)
 	if err != nil {
 		xl.Errorf("create mux session error: %v", err)
+		_ = remote.Close()
 		return
 	}
 	defer session.Close()
+	stopWatch := context.AfterFunc(pxy.ctx, func() {
+		_ = session.Close()
+	})
+	defer stopWatch()
 
 	for {
 		muxConn, err := session.Accept()
@@ -196,7 +203,8 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, 
 	defer func() {
 		if quicListener != nil {
 			_ = quicListener.Close()
-		} else if listenConn != nil {
+		}
+		if listenConn != nil {
 			_ = listenConn.Close()
 		}
 	}()

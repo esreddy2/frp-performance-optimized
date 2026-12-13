@@ -19,6 +19,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime/pprof"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -194,13 +196,63 @@ func TestNewKCPConnFromUDP(t *testing.T) {
 		require.NoError(t, err)
 		defer udpConn.Close()
 
-		badAddrs := []string{"127.0.0.1", "127.0.0.1:70000", "127.0.0.1:notaport", ":::invalid"}
+		badAddrs := []string{"", ":0", "127.0.0.1:0", "127.0.0.1", "127.0.0.1:70000", "127.0.0.1:notaport", ":::invalid"}
 		for _, badAddr := range badAddrs {
 			conn, err := NewKCPConnFromUDP(udpConn, false, badAddr)
 			require.Error(t, err, "expected error for raddr=%q", badAddr)
 			require.Nil(t, conn)
 		}
 		require.NoError(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)))
+	})
+
+	t.Run("nil_conn_returns_error_without_panic", func(t *testing.T) {
+		var conn net.Conn
+		var err error
+		require.NotPanics(t, func() {
+			conn, err = NewKCPConnFromUDP(nil, false, "127.0.0.1:12345")
+		})
+		require.ErrorContains(t, err, "nil")
+		require.Nil(t, conn)
+	})
+
+	t.Run("ownConn_false_readLoop_clears_on_udpConn_close", func(t *testing.T) {
+		countKCPReadLoops := func() int {
+			var buf bytes.Buffer
+			_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
+			count := 0
+			for stack := range strings.SplitSeq(buf.String(), "\n\n") {
+				if strings.Contains(stack, "xtaci/kcp-go/v5.(*UDPSession).readLoop") {
+					count++
+				}
+			}
+			return count
+		}
+
+		peerUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		require.NoError(t, err)
+		defer peerUDP.Close()
+
+		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		require.NoError(t, err)
+		defer udpConn.Close()
+
+		baseLoops := countKCPReadLoops()
+		kcpConn, err := NewKCPConnFromUDP(udpConn, false, peerUDP.LocalAddr().String())
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			return countKCPReadLoops() == baseLoops+1
+		}, 2*time.Second, 10*time.Millisecond)
+
+		require.NoError(t, kcpConn.Close())
+		// With ownConn=false, kcpConn.Close() leaves udpConn open so readLoop stays parked until udpConn.Close().
+		time.Sleep(30 * time.Millisecond)
+		require.GreaterOrEqual(t, countKCPReadLoops(), baseLoops+1)
+
+		require.NoError(t, udpConn.Close())
+		require.Eventually(t, func() bool {
+			return countKCPReadLoops() == baseLoops
+		}, 2*time.Second, 10*time.Millisecond)
 	})
 }
 
@@ -419,12 +471,13 @@ func TestKCPListenerConcurrentAcceptAndClose(t *testing.T) {
 
 type stubNetListener struct {
 	closeCalls atomic.Int32
+	closeErr   error
 }
 
 func (s *stubNetListener) Accept() (net.Conn, error) { return nil, errors.New("closed") }
 func (s *stubNetListener) Close() error {
 	s.closeCalls.Add(1)
-	return nil
+	return s.closeErr
 }
 func (s *stubNetListener) Addr() net.Addr { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} }
 
@@ -436,4 +489,132 @@ type closeTrackingConn struct {
 func (c *closeTrackingConn) Close() error {
 	c.closed.Store(true)
 	return nil
+}
+
+func TestKCPListenerAcceptDoesNotReturnConnAfterClose(t *testing.T) {
+	t.Run("post_dequeue_done_recheck_closes_conn", func(t *testing.T) {
+		for range 50 {
+			c := &closeTrackingConn{}
+			l := &KCPListener{
+				listener: &stubNetListener{},
+				acceptCh: make(chan net.Conn, 1),
+				done:     make(chan struct{}),
+			}
+			l.acceptCh <- c
+			close(l.done)
+
+			got, err := l.Accept()
+			require.Nil(t, got)
+			require.ErrorIs(t, err, ErrKCPListenerClosed)
+			if len(l.acceptCh) == 0 {
+				require.True(t, c.closed.Load(), "dequeued conn after done must be closed")
+			}
+		}
+	})
+
+	t.Run("close_propagates_listener_error", func(t *testing.T) {
+		wantErr := errors.New("kcp socket close failure")
+		stub := &stubNetListener{closeErr: wantErr}
+		l := &KCPListener{
+			listener: stub,
+			acceptCh: make(chan net.Conn, 1),
+			done:     make(chan struct{}),
+		}
+		require.ErrorIs(t, l.Close(), wantErr)
+		require.ErrorIs(t, l.Close(), wantErr)
+		require.Equal(t, int32(1), stub.closeCalls.Load())
+	})
+
+	t.Run("concurrent_accept_and_close_never_returns_conn_after_close", func(t *testing.T) {
+		for range 30 {
+			l, err := ListenKcp("127.0.0.1:0")
+			require.NoError(t, err)
+
+			raddr, ok := l.Addr().(*net.UDPAddr)
+			require.True(t, ok)
+
+			udpConn, err := net.DialUDP("udp", nil, raddr)
+			require.NoError(t, err)
+			kcpConn, err := NewKCPConnFromUDP(udpConn, true, raddr.String())
+			require.NoError(t, err)
+			_, err = kcpConn.Write([]byte("queued"))
+			require.NoError(t, err)
+
+			require.Eventually(t, func() bool {
+				return len(l.acceptCh) == 1
+			}, 2*time.Second, 5*time.Millisecond)
+
+			var closedFinished atomic.Bool
+			var returnedAfterClose atomic.Bool
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				<-start
+				require.NoError(t, l.Close())
+				closedFinished.Store(true)
+			})
+			wg.Go(func() {
+				<-start
+				conn, acceptErr := l.Accept()
+				if acceptErr == nil && conn != nil {
+					if closedFinished.Load() {
+						returnedAfterClose.Store(true)
+					}
+					_ = conn.Close()
+				}
+			})
+			close(start)
+			wg.Wait()
+
+			require.False(t, returnedAfterClose.Load(), "Accept returned conn after Close completed")
+			conn, acceptErr := l.Accept()
+			require.Nil(t, conn)
+			require.ErrorIs(t, acceptErr, ErrKCPListenerClosed)
+
+			_ = kcpConn.Close()
+			_ = udpConn.Close()
+		}
+	})
+
+	t.Run("handoff_drops_conn_when_acceptCh_full_and_done_closed", func(t *testing.T) {
+		peerUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		require.NoError(t, err)
+		defer peerUDP.Close()
+
+		rawUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		require.NoError(t, err)
+		defer rawUDP.Close()
+
+		sess, err := kcp.NewConn4(1, peerUDP.LocalAddr(), nil, 10, 3, false, rawUDP)
+		require.NoError(t, err)
+
+		l := &KCPListener{
+			acceptCh: make(chan net.Conn, 1),
+			done:     make(chan struct{}),
+		}
+		l.acceptCh <- &closeTrackingConn{}
+		close(l.done)
+
+		var accepted atomic.Bool
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			l.runAcceptLoop(func() (*kcp.UDPSession, error) {
+				if !accepted.Swap(true) {
+					return sess, nil
+				}
+				return nil, errors.New("closed")
+			})
+		}()
+
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("runAcceptLoop did not exit")
+		}
+
+		// sess must have been closed when handoff returned false.
+		_, writeErr := sess.Write([]byte("closed"))
+		require.Error(t, writeErr)
+	})
 }

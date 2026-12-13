@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
@@ -13,11 +14,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	quic "github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/config/v1/validation"
+	"github.com/fatedier/frp/pkg/msg"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
+	"github.com/fatedier/frp/pkg/util/util"
+	"github.com/fatedier/frp/pkg/util/version"
 )
 
 type lifecycleListener struct {
@@ -562,4 +569,302 @@ func TestNewServiceReleasesListenersOnVhostHTTPSBindFailure(t *testing.T) {
 		require.NoError(t, conn.Close())
 	}
 	assertLifecyclePorts(t, []string{blocked.Addr().String()}, false)
+}
+
+func TestServiceHandleQUICListenerAcceptsAndDrainsOnClose(t *testing.T) {
+	cfg := &v1.ServerConfig{
+		BindAddr:      "127.0.0.1",
+		ProxyBindAddr: "127.0.0.1",
+		QUICBindPort:  freeLifecycleUDPPort(t),
+	}
+	require.NoError(t, cfg.Complete())
+	cfg.BindPort = 0
+	_, err := validation.NewConfigValidator(nil).ValidateServerConfig(cfg)
+	require.NoError(t, err)
+
+	svr, err := NewService(cfg)
+	require.NoError(t, err)
+	defer svr.Close()
+
+	quicAddr := svr.quicConn.LocalAddr().String()
+
+	ctx := t.Context()
+	runDone := make(chan struct{})
+	go func() {
+		svr.Run(ctx)
+		close(runDone)
+	}()
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+	qConn, err := quic.DialAddr(dialCtx, quicAddr, &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"frp"},
+	}, nil)
+	require.NoError(t, err)
+	defer qConn.CloseWithError(0, "")
+
+	stream, err := qConn.OpenStreamSync(dialCtx)
+	require.NoError(t, err)
+	streamConn := netpkg.QuicStreamToNetConn(stream, qConn)
+	msgConn := msg.NewConn(streamConn, msg.NewV1ReadWriter(streamConn))
+	now := time.Now().Unix()
+	require.NoError(t, msgConn.WriteMsg(&msg.Login{
+		Version:      version.Full(),
+		Timestamp:    now,
+		PrivilegeKey: util.GetAuthKey("", now),
+		RunID:        "quic-lifecycle-run",
+	}))
+	var loginResp msg.LoginResp
+	require.NoError(t, msgConn.ReadMsgInto(&loginResp))
+	require.Empty(t, loginResp.Error)
+	require.Equal(t, "quic-lifecycle-run", loginResp.RunID)
+
+	// Closing the service must drain HandleQUICListener / quicConnsWG and release the UDP port.
+	require.NoError(t, svr.Close())
+	waitForSignal(t, runDone, "Run exit after Close with active QUIC connection")
+
+	select {
+	case <-qConn.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("QUIC client connection was not closed on Service.Close()")
+	}
+
+	rebound, err := net.ListenPacket("udp", quicAddr)
+	require.NoError(t, err, "QUIC UDP port was not released after Close()")
+	require.NoError(t, rebound.Close())
+}
+
+func TestNewServiceReleasesListenersOnAdditionalFailurePaths(t *testing.T) {
+	t.Run("MetricsServer port conflict and invalid TLS", func(t *testing.T) {
+		for _, mode := range []string{"port conflict", "invalid TLS certificate"} {
+			t.Run(mode, func(t *testing.T) {
+				cfg := &v1.ServerConfig{
+					BindAddr:      "127.0.0.1",
+					ProxyBindAddr: "127.0.0.1",
+					WebServer:     v1.WebServerConfig{Addr: "127.0.0.1"},
+					MetricsServer: v1.MetricsServerConfig{Addr: "127.0.0.1"},
+				}
+				require.NoError(t, cfg.Complete())
+				dir := t.TempDir()
+				cfg.SSHTunnelGateway.AutoGenPrivateKeyPath = filepath.Join(dir, "ssh_key")
+
+				tcpPorts := []*int{
+					&cfg.BindPort, &cfg.TCPMuxHTTPConnectPort, &cfg.SSHTunnelGateway.BindPort,
+					&cfg.VhostHTTPPort, &cfg.VhostHTTPSPort, &cfg.WebServer.Port, &cfg.MetricsServer.Port,
+				}
+				tcpReservations := make([]net.Listener, 0, len(tcpPorts))
+				tcpAddresses := make([]string, 0, len(tcpPorts))
+				for _, port := range tcpPorts {
+					ln, err := net.Listen("tcp", "127.0.0.1:0")
+					require.NoError(t, err)
+					t.Cleanup(func() { _ = ln.Close() })
+					*port = ln.Addr().(*net.TCPAddr).Port
+					tcpReservations = append(tcpReservations, ln)
+					tcpAddresses = append(tcpAddresses, ln.Addr().String())
+				}
+
+				udpPorts := []*int{&cfg.KCPBindPort, &cfg.QUICBindPort}
+				udpReservations := make([]net.PacketConn, 0, len(udpPorts))
+				udpAddresses := make([]string, 0, len(udpPorts))
+				for _, port := range udpPorts {
+					conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+					require.NoError(t, err)
+					t.Cleanup(func() { _ = conn.Close() })
+					*port = conn.LocalAddr().(*net.UDPAddr).Port
+					udpReservations = append(udpReservations, conn)
+					udpAddresses = append(udpAddresses, conn.LocalAddr().String())
+				}
+
+				metricsReservation := tcpReservations[len(tcpReservations)-1]
+				if mode == "invalid TLS certificate" {
+					certFile := filepath.Join(dir, "cert.pem")
+					keyFile := filepath.Join(dir, "key.pem")
+					require.NoError(t, os.WriteFile(certFile, []byte("invalid cert"), 0o600))
+					require.NoError(t, os.WriteFile(keyFile, []byte("invalid key"), 0o600))
+					cfg.MetricsServer.TLS = &v1.TLSConfig{CertFile: certFile, KeyFile: keyFile}
+					require.NoError(t, metricsReservation.Close())
+				}
+				for _, ln := range tcpReservations[:len(tcpReservations)-1] {
+					require.NoError(t, ln.Close())
+				}
+				for _, conn := range udpReservations {
+					require.NoError(t, conn.Close())
+				}
+
+				svr, err := NewService(cfg)
+				if svr != nil {
+					defer svr.Close()
+				}
+				require.Nil(t, svr)
+				require.Error(t, err)
+				if mode == "port conflict" {
+					require.NoError(t, metricsReservation.Close())
+				}
+				assertLifecyclePorts(t, tcpAddresses, true)
+				for _, address := range udpAddresses {
+					conn, err := net.ListenPacket("udp", address)
+					require.NoError(t, err, "UDP listener %s was not released", address)
+					require.NoError(t, conn.Close())
+				}
+			})
+		}
+	})
+
+	t.Run("VhostHTTPPort bind failure", func(t *testing.T) {
+		blocked, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer blocked.Close()
+
+		cfg := &v1.ServerConfig{
+			BindAddr:      "127.0.0.1",
+			ProxyBindAddr: "127.0.0.1",
+			VhostHTTPPort: blocked.Addr().(*net.TCPAddr).Port,
+		}
+		require.NoError(t, cfg.Complete())
+		cfg.SSHTunnelGateway.AutoGenPrivateKeyPath = filepath.Join(t.TempDir(), "ssh_key")
+
+		tcpPorts := []*int{&cfg.BindPort, &cfg.TCPMuxHTTPConnectPort, &cfg.SSHTunnelGateway.BindPort}
+		tcpReservations := make([]net.Listener, 0, len(tcpPorts))
+		tcpAddresses := make([]string, 0, len(tcpPorts))
+		for _, port := range tcpPorts {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ln.Close() })
+			*port = ln.Addr().(*net.TCPAddr).Port
+			tcpReservations = append(tcpReservations, ln)
+			tcpAddresses = append(tcpAddresses, ln.Addr().String())
+		}
+		udpPorts := []*int{&cfg.KCPBindPort, &cfg.QUICBindPort}
+		udpReservations := make([]net.PacketConn, 0, len(udpPorts))
+		udpAddresses := make([]string, 0, len(udpPorts))
+		for _, port := range udpPorts {
+			conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			*port = conn.LocalAddr().(*net.UDPAddr).Port
+			udpReservations = append(udpReservations, conn)
+			udpAddresses = append(udpAddresses, conn.LocalAddr().String())
+		}
+		for _, ln := range tcpReservations {
+			require.NoError(t, ln.Close())
+		}
+		for _, conn := range udpReservations {
+			require.NoError(t, conn.Close())
+		}
+
+		svr, err := NewService(cfg)
+		if svr != nil {
+			defer svr.Close()
+		}
+		require.Nil(t, svr)
+		require.ErrorContains(t, err, "create vhost http listener error")
+		assertLifecyclePorts(t, tcpAddresses, true)
+		for _, address := range udpAddresses {
+			conn, err := net.ListenPacket("udp", address)
+			require.NoError(t, err, "UDP listener %s was not released", address)
+			require.NoError(t, conn.Close())
+		}
+	})
+
+	t.Run("SSHTunnelGateway bind failure", func(t *testing.T) {
+		blocked, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer blocked.Close()
+
+		cfg := &v1.ServerConfig{
+			BindAddr:      "127.0.0.1",
+			ProxyBindAddr: "127.0.0.1",
+		}
+		require.NoError(t, cfg.Complete())
+		cfg.SSHTunnelGateway.BindPort = blocked.Addr().(*net.TCPAddr).Port
+		cfg.SSHTunnelGateway.AutoGenPrivateKeyPath = filepath.Join(t.TempDir(), "ssh_key")
+
+		tcpPorts := []*int{&cfg.BindPort, &cfg.TCPMuxHTTPConnectPort}
+		tcpReservations := make([]net.Listener, 0, len(tcpPorts))
+		tcpAddresses := make([]string, 0, len(tcpPorts))
+		for _, port := range tcpPorts {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ln.Close() })
+			*port = ln.Addr().(*net.TCPAddr).Port
+			tcpReservations = append(tcpReservations, ln)
+			tcpAddresses = append(tcpAddresses, ln.Addr().String())
+		}
+		udpPorts := []*int{&cfg.KCPBindPort, &cfg.QUICBindPort}
+		udpReservations := make([]net.PacketConn, 0, len(udpPorts))
+		udpAddresses := make([]string, 0, len(udpPorts))
+		for _, port := range udpPorts {
+			conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			*port = conn.LocalAddr().(*net.UDPAddr).Port
+			udpReservations = append(udpReservations, conn)
+			udpAddresses = append(udpAddresses, conn.LocalAddr().String())
+		}
+		for _, ln := range tcpReservations {
+			require.NoError(t, ln.Close())
+		}
+		for _, conn := range udpReservations {
+			require.NoError(t, conn.Close())
+		}
+
+		svr, err := NewService(cfg)
+		if svr != nil {
+			defer svr.Close()
+		}
+		require.Nil(t, svr)
+		require.ErrorContains(t, err, "create ssh gateway error")
+		assertLifecyclePorts(t, tcpAddresses, true)
+		for _, address := range udpAddresses {
+			conn, err := net.ListenPacket("udp", address)
+			require.NoError(t, err, "UDP listener %s was not released", address)
+			require.NoError(t, conn.Close())
+		}
+	})
+
+	t.Run("QUICBindPort Listen failure releases earlier listeners", func(t *testing.T) {
+		blockedUDP, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer blockedUDP.Close()
+
+		cfg := &v1.ServerConfig{
+			BindAddr:      "127.0.0.1",
+			ProxyBindAddr: "127.0.0.1",
+			QUICBindPort:  blockedUDP.LocalAddr().(*net.UDPAddr).Port,
+		}
+		require.NoError(t, cfg.Complete())
+
+		tcpPorts := []*int{&cfg.BindPort, &cfg.TCPMuxHTTPConnectPort}
+		tcpReservations := make([]net.Listener, 0, len(tcpPorts))
+		tcpAddresses := make([]string, 0, len(tcpPorts))
+		for _, port := range tcpPorts {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ln.Close() })
+			*port = ln.Addr().(*net.TCPAddr).Port
+			tcpReservations = append(tcpReservations, ln)
+			tcpAddresses = append(tcpAddresses, ln.Addr().String())
+		}
+		kcpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		cfg.KCPBindPort = kcpConn.LocalAddr().(*net.UDPAddr).Port
+		kcpAddr := kcpConn.LocalAddr().String()
+		require.NoError(t, kcpConn.Close())
+		for _, ln := range tcpReservations {
+			require.NoError(t, ln.Close())
+		}
+
+		svr, err := NewService(cfg)
+		if svr != nil {
+			defer svr.Close()
+		}
+		require.Nil(t, svr)
+		require.ErrorContains(t, err, "listen on quic udp address")
+		assertLifecyclePorts(t, tcpAddresses, true)
+
+		kcpRebound, err := net.ListenPacket("udp", kcpAddr)
+		require.NoError(t, err, "KCP listener %s was not released", kcpAddr)
+		require.NoError(t, kcpRebound.Close())
+	})
 }

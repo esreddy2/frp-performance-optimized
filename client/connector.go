@@ -91,6 +91,7 @@ type defaultConnectorImpl struct {
 	mu                 sync.Mutex
 	muxSession         *fmux.Session
 	quicConn           *quic.Conn
+	quicClose          func()
 	enable0RTTWarnOnce sync.Once
 }
 
@@ -140,6 +141,10 @@ func (c *defaultConnectorImpl) Open() error {
 		if c.quicConn != nil {
 			_ = c.quicConn.CloseWithError(0, "")
 			c.quicConn = nil
+		}
+		if c.quicClose != nil {
+			c.quicClose()
+			c.quicClose = nil
 		}
 
 		tlsConfig, err := c.clientTLSConfig()
@@ -219,15 +224,21 @@ func (c *defaultConnectorImpl) Open() error {
 			tr := &quic.Transport{Conn: udpConn}
 			conn, err := tr.Dial(dialCtx, udpAddr, tlsConfig, quicConfig)
 			if err != nil {
-				tr.Close()
+				_ = tr.Close()
+				_ = udpConn.Close()
 				return fmt.Errorf("dial quic server %s: %w (the server must listen for quic on udp port %d: set quicBindPort in the server config)",
 					serverAddr, err, c.cfg.ServerPort)
 			}
+			closeTransport := sync.OnceFunc(func() {
+				_ = tr.Close()
+				_ = udpConn.Close()
+			})
 			go func() {
 				<-conn.Context().Done()
-				_ = udpConn.Close()
+				closeTransport()
 			}()
 			c.quicConn = conn
+			c.quicClose = closeTransport
 			return nil
 		}
 
@@ -372,6 +383,10 @@ func (c *defaultConnectorImpl) Close() error {
 			errs = append(errs, err)
 		}
 		c.quicConn = nil
+	}
+	if c.quicClose != nil {
+		c.quicClose()
+		c.quicClose = nil
 	}
 	if c.muxSession != nil {
 		if err := c.muxSession.Close(); err != nil {

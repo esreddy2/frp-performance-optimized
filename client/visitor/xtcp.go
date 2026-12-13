@@ -132,7 +132,11 @@ func (sv *XTCPVisitor) keepTunnelOpenWorker() {
 	ticker := time.NewTicker(time.Duration(minRetryInterval) * time.Second)
 	defer ticker.Stop()
 
-	sv.startTunnelCh <- struct{}{}
+	select {
+	case <-sv.ctx.Done():
+		return
+	case sv.startTunnelCh <- struct{}{}:
+	}
 	for {
 		select {
 		case <-sv.ctx.Done():

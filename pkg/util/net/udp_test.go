@@ -673,3 +673,79 @@ func TestUDPListenerWriteChAndFakeConnWriteConcurrentClose(t *testing.T) {
 		}
 	})
 }
+
+func TestFakeUDPConnReadZeroLengthAndCloseDrainsPackets(t *testing.T) {
+	fc := NewFakeUDPConn(nil, &net.UDPAddr{}, &net.UDPAddr{})
+
+	// Open connection with zero-length read returns (0, nil).
+	n, err := fc.Read([]byte{})
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+
+	// Enqueue unread packets from pool; Close() must drain them without panic/race.
+	for range 5 {
+		pkt := pool.GetBuf(16)
+		copy(pkt, "unread-packet")
+		fc.putPacket(pkt)
+	}
+	require.Len(t, fc.packets, 5)
+
+	require.NoError(t, fc.Close())
+	require.Len(t, fc.packets, 0)
+
+	// Closed connection with zero-length read returns io.EOF.
+	n, err = fc.Read([]byte{})
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, 0, n)
+}
+
+func TestListenUDPErrorPathsAndAcceptCloseRace(t *testing.T) {
+	t.Run("invalid bind address", func(t *testing.T) {
+		ln, err := ListenUDP("127.0.0.1", -1)
+		require.Error(t, err)
+		require.Nil(t, ln)
+
+		ln, err = ListenUDP("invalid host name [", 0)
+		require.Error(t, err)
+		require.Nil(t, ln)
+	})
+
+	t.Run("busy UDP port", func(t *testing.T) {
+		busy, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		require.NoError(t, err)
+		defer busy.Close()
+
+		ln, err := ListenUDP("127.0.0.1", busy.LocalAddr().(*net.UDPAddr).Port)
+		require.Error(t, err)
+		require.Nil(t, ln)
+	})
+
+	t.Run("Accept inner closeCh and closed acceptCh", func(t *testing.T) {
+		for range 20 {
+			ln := &UDPListener{
+				acceptCh:  make(chan net.Conn, 1),
+				writeCh:   make(chan *UDPPacket, 1),
+				closeCh:   make(chan struct{}),
+				fakeConns: make(map[string]*FakeUDPConn),
+			}
+			fc := NewFakeUDPConn(ln, &net.UDPAddr{}, &net.UDPAddr{})
+			ln.acceptCh <- fc
+			ln.signalClose()
+
+			conn, err := ln.Accept()
+			require.Nil(t, conn)
+			require.Error(t, err)
+			_ = fc.Close()
+		}
+
+		// Closed acceptCh with open closeCh hits !ok branch cleanly.
+		ln2 := &UDPListener{
+			acceptCh: make(chan net.Conn),
+			closeCh:  make(chan struct{}),
+		}
+		close(ln2.acceptCh)
+		conn, err := ln2.Accept()
+		require.Nil(t, conn)
+		require.ErrorContains(t, err, "closed")
+	})
+}

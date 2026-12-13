@@ -18,16 +18,22 @@ package proxy
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	fmux "github.com/fatedier/yamux"
+	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/wire"
+	"github.com/fatedier/frp/pkg/transport"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
@@ -151,4 +157,240 @@ func TestXTCPProxyListenByQUICConcurrentNoRace(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("concurrent listenByQUIC did not exit in time")
 	}
+}
+
+func startLocalTCPEcho(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func TestXTCPProxyListenByKCP(t *testing.T) {
+	t.Run("success echoes stream and ownConn=false closes udp socket", func(t *testing.T) {
+		localPort := startLocalTCPEcho(t)
+		clientCfg := &v1.ClientCommonConfig{}
+		require.NoError(t, clientCfg.Complete())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		base := &BaseProxy{
+			baseCfg: &v1.ProxyBaseConfig{
+				Name:         "xtcp-kcp",
+				ProxyBackend: v1.ProxyBackend{LocalIP: "127.0.0.1", LocalPort: localPort},
+			},
+			clientCfg: clientCfg,
+			xl:        xlog.New(),
+			ctx:       ctx,
+		}
+		pxy := &XTCPProxy{
+			BaseProxy: base,
+			cfg:       &v1.XTCPProxyConfig{ProxyBaseConfig: *base.baseCfg},
+		}
+
+		listenConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		require.NoError(t, err)
+		proxyAddr := listenConn.LocalAddr().(*net.UDPAddr)
+
+		peerConn, err := net.DialUDP("udp", nil, proxyAddr)
+		require.NoError(t, err)
+		defer peerConn.Close()
+		peerAddr := peerConn.LocalAddr().(*net.UDPAddr)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pxy.listenByKCP(listenConn, peerAddr, &msg.StartWorkConn{})
+		}()
+
+		kcpClient, err := netpkg.NewKCPConnFromUDP(peerConn, true, proxyAddr.String())
+		require.NoError(t, err)
+		defer kcpClient.Close()
+
+		fmuxCfg := fmux.DefaultConfig()
+		fmuxCfg.LogOutput = io.Discard
+		sess, err := fmux.Client(kcpClient, fmuxCfg)
+		require.NoError(t, err)
+
+		stream, err := sess.OpenStream()
+		require.NoError(t, err)
+		require.NoError(t, stream.SetDeadline(time.Now().Add(3*time.Second)))
+
+		payload := []byte("xtcp-kcp-echo")
+		_, err = stream.Write(payload)
+		require.NoError(t, err)
+		got := make([]byte, len(payload))
+		_, err = io.ReadFull(stream, got)
+		require.NoError(t, err)
+		require.Equal(t, payload, got)
+		_ = stream.Close()
+
+		// Cancel pxy.ctx to tear down listenByKCP; lConn.Close() must release
+		// proxyAddr despite ownConn=false.
+		require.NoError(t, sess.Close())
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("listenByKCP did not exit after context cancel")
+		}
+
+		rebound, err := net.ListenUDP("udp", proxyAddr)
+		require.NoError(t, err, "listenByKCP did not close lConn")
+		require.NoError(t, rebound.Close())
+	})
+
+	t.Run("fmux.Server error closes remote and lConn", func(t *testing.T) {
+		origServer := newYamuxServer
+		var capturedRemote net.Conn
+		newYamuxServer = func(conn io.ReadWriteCloser, cfg *fmux.Config) (*fmux.Session, error) {
+			capturedRemote = conn.(net.Conn)
+			return nil, errors.New("forced yamux server error")
+		}
+		t.Cleanup(func() {
+			newYamuxServer = origServer
+		})
+
+		clientCfg := &v1.ClientCommonConfig{}
+		require.NoError(t, clientCfg.Complete())
+		pxy := &XTCPProxy{
+			BaseProxy: &BaseProxy{
+				baseCfg:   &v1.ProxyBaseConfig{Name: "xtcp-kcp-err"},
+				clientCfg: clientCfg,
+				xl:        xlog.New(),
+				ctx:       context.Background(),
+			},
+			cfg: &v1.XTCPProxyConfig{ProxyBaseConfig: v1.ProxyBaseConfig{Name: "xtcp-kcp-err"}},
+		}
+
+		listenConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		require.NoError(t, err)
+		proxyAddr := listenConn.LocalAddr().(*net.UDPAddr)
+		raddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 65432}
+
+		pxy.listenByKCP(listenConn, raddr, &msg.StartWorkConn{})
+
+		require.NotNil(t, capturedRemote)
+		_, writeErr := capturedRemote.Write([]byte("after-close"))
+		require.Error(t, writeErr, "remote KCP conn was not closed when fmux.Server failed")
+
+		rebound, err := net.ListenUDP("udp", proxyAddr)
+		require.NoError(t, err, "listenByKCP leaked UDP socket on fmux.Server error")
+		require.NoError(t, rebound.Close())
+	})
+}
+
+func TestXTCPProxyListenByQUICClosesListenConnAndAcceptsStreams(t *testing.T) {
+	localPort := startLocalTCPEcho(t)
+	clientCfg := &v1.ClientCommonConfig{}
+	require.NoError(t, clientCfg.Complete())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	base := &BaseProxy{
+		baseCfg: &v1.ProxyBaseConfig{
+			Name:         "xtcp-quic-streams",
+			ProxyBackend: v1.ProxyBackend{LocalIP: "127.0.0.1", LocalPort: localPort},
+		},
+		clientCfg: clientCfg,
+		xl:        xlog.New(),
+		ctx:       ctx,
+	}
+	pxy := &XTCPProxy{
+		BaseProxy: base,
+		cfg:       &v1.XTCPProxyConfig{ProxyBaseConfig: *base.baseCfg},
+	}
+
+	listenConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	proxyAddr := listenConn.LocalAddr().(*net.UDPAddr)
+
+	allowedUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer allowedUDP.Close()
+	raddr := allowedUDP.LocalAddr().(*net.UDPAddr)
+
+	rogueUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer rogueUDP.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pxy.listenByQUIC(listenConn, raddr, &msg.StartWorkConn{})
+	}()
+
+	clientTLS, err := transport.NewClientTLSConfigWithSystemCA("", "", "", "", false)
+	require.NoError(t, err)
+	clientTLS.NextProtos = []string{"frp"}
+
+	// Wait for quicListener to start by dialing from the allowed peer socket.
+	var allowedConn *quic.Conn
+	require.Eventually(t, func() bool {
+		dialCtx, dialCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer dialCancel()
+		c, dialErr := quic.Dial(dialCtx, allowedUDP, proxyAddr, clientTLS, nil)
+		if dialErr != nil {
+			return false
+		}
+		allowedConn = c
+		return true
+	}, 3*time.Second, 20*time.Millisecond)
+	defer allowedConn.CloseWithError(0, "")
+
+	// A peer from a different remote address must be rejected/closed immediately.
+	rogueCtx, rogueCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer rogueCancel()
+	rogueConn, err := quic.Dial(rogueCtx, rogueUDP, proxyAddr, clientTLS, nil)
+	if err == nil {
+		select {
+		case <-rogueConn.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("rogue QUIC peer was not closed by listenByQUIC")
+		}
+		_ = rogueConn.CloseWithError(0, "")
+	}
+
+	// Allowed peer opens a stream and echoes through HandleTCPWorkConnection.
+	stream, err := allowedConn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	require.NoError(t, stream.SetDeadline(time.Now().Add(3*time.Second)))
+
+	payload := []byte("xtcp-quic-echo")
+	_, err = stream.Write(payload)
+	require.NoError(t, err)
+	got := make([]byte, len(payload))
+	_, err = io.ReadFull(stream, got)
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
+	_ = stream.Close()
+
+	// Cancel proxy context; listenByQUIC must exit and close listenConn itself.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("listenByQUIC did not exit on context cancel")
+	}
+
+	rebound, err := net.ListenUDP("udp", proxyAddr)
+	require.NoError(t, err, "listenByQUIC leaked listenConn after quicListener.Close()")
+	require.NoError(t, rebound.Close())
 }

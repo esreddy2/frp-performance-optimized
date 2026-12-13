@@ -1,6 +1,7 @@
 package visitor
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -12,7 +13,10 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"runtime/pprof"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1203,4 +1207,137 @@ func TestKCPTunnelSessionOpenConnUnblockedByCloseAndReInit(t *testing.T) {
 		_, err = session.OpenConn(canceledCtx)
 		require.ErrorIs(t, err, context.Canceled)
 	})
+}
+
+func countMatchingGoroutines(substr string) int {
+	var buf bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
+	count := 0
+	for stack := range strings.SplitSeq(buf.String(), "\n\n") {
+		if strings.Contains(stack, substr) {
+			count++
+		}
+	}
+	return count
+}
+
+func TestXTCPVisitorKeepTunnelOpenImmediateCloseNoGoroutineLeak(t *testing.T) {
+	baseWorkers := countMatchingGoroutines("keepTunnelOpenWorker")
+	baseProcessors := countMatchingGoroutines("processTunnelStartEvents")
+
+	clientCfg := &v1.ClientCommonConfig{}
+	require.NoError(t, clientCfg.Complete())
+	transporter := transport.NewMessageTransporter(noopMsgSender{})
+	vm := NewManager(context.Background(), "run-xtcp-leak", clientCfg, nil, transporter, nil, "")
+	defer vm.Close()
+
+	for i := range 100 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cfg := &v1.XTCPVisitorConfig{
+			VisitorBaseConfig: v1.VisitorBaseConfig{
+				Name:       "xtcp-leak",
+				Type:       "xtcp",
+				ServerName: "srv",
+				BindPort:   -1,
+			},
+			KeepTunnelOpen: true,
+		}
+		cfg.Complete()
+
+		v, err := NewVisitor(ctx, cfg, clientCfg, vm.helper)
+		require.NoError(t, err, "iteration %d", i)
+		require.NoError(t, v.Run(), "iteration %d", i)
+		cancel()
+		v.Close()
+	}
+
+	require.Eventually(t, func() bool {
+		return countMatchingGoroutines("keepTunnelOpenWorker") == baseWorkers &&
+			countMatchingGoroutines("processTunnelStartEvents") == baseProcessors
+	}, 3*time.Second, 20*time.Millisecond, "keepTunnelOpenWorker or processTunnelStartEvents leaked goroutines")
+}
+
+type mockXTCPTunnelSession struct {
+	mu          sync.Mutex
+	openCalls   atomic.Int32
+	closeCalls  atomic.Int32
+	openResults []func() (net.Conn, error)
+}
+
+func (m *mockXTCPTunnelSession) Init(context.Context, *net.UDPConn, *net.UDPAddr) error {
+	return nil
+}
+
+func (m *mockXTCPTunnelSession) OpenConn(context.Context) (net.Conn, error) {
+	idx := int(m.openCalls.Add(1) - 1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if idx < len(m.openResults) {
+		return m.openResults[idx]()
+	}
+	return nil, ErrNoTunnelSession
+}
+
+func (m *mockXTCPTunnelSession) Close() {
+	m.closeCalls.Add(1)
+}
+
+func TestXTCPVisitorKeepTunnelOpenWorkerTickerChecksAndRetries(t *testing.T) {
+	clientCfg := &v1.ClientCommonConfig{}
+	require.NoError(t, clientCfg.Complete())
+	transporter := transport.NewMessageTransporter(noopMsgSender{})
+	vm := NewManager(context.Background(), "run-xtcp-tick", clientCfg, nil, transporter, nil, "")
+	defer vm.Close()
+
+	cfg := &v1.XTCPVisitorConfig{
+		VisitorBaseConfig: v1.VisitorBaseConfig{
+			Name:       "xtcp-tick",
+			Type:       "xtcp",
+			ServerName: "srv",
+			BindPort:   -1,
+		},
+		KeepTunnelOpen:   true,
+		MinRetryInterval: 1,
+		MaxRetriesAnHour: 360000,
+	}
+	cfg.Complete()
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	peerClosed := make(chan error, 1)
+	go func() {
+		_, err := c2.Read(make([]byte, 1))
+		peerClosed <- err
+	}()
+
+	sess := &mockXTCPTunnelSession{
+		openResults: []func() (net.Conn, error){
+			func() (net.Conn, error) {
+				return nil, errors.New("broken tunnel")
+			},
+			func() (net.Conn, error) {
+				return c1, nil
+			},
+		},
+	}
+
+	v, err := NewVisitor(context.Background(), cfg, clientCfg, vm.helper)
+	require.NoError(t, err)
+	xtcpVisitor := v.(*XTCPVisitor)
+	xtcpVisitor.session = sess
+
+	require.NoError(t, xtcpVisitor.Run())
+	defer xtcpVisitor.Close()
+
+	select {
+	case err := <-peerClosed:
+		require.ErrorIs(t, err, io.EOF)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for keepTunnelOpenWorker ticker to verify and close tunnel conn")
+	}
+
+	require.GreaterOrEqual(t, sess.openCalls.Load(), int32(2))
+	require.GreaterOrEqual(t, sess.closeCalls.Load(), int32(1))
 }

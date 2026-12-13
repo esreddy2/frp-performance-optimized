@@ -515,4 +515,76 @@ func TestWebsocketListenerBinaryFrameAndPendingCleanup(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("Close tears down live pending HTTP 101 upgrade before Accept", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			wl, peer, raw, handlerDone := newWebsocketPipe(t)
+			peerErr := make(chan error, 1)
+			go func() {
+				_, pErr := peer.Read(make([]byte, 1))
+				peerErr <- pErr
+			}()
+
+			// Wait until the handler goroutine is durably blocked on wl.acceptCh <- conn
+			// with the connection registered in wl.pending.
+			synctest.Wait()
+			wl.mu.Lock()
+			pendingCount := len(wl.pending)
+			wl.mu.Unlock()
+			require.Equal(t, 1, pendingCount)
+
+			require.NoError(t, wl.Close())
+			require.ErrorIs(t, <-peerErr, io.EOF)
+			<-handlerDone
+
+			_, err := raw.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+
+			wl.mu.Lock()
+			pendingCount = len(wl.pending)
+			wl.mu.Unlock()
+			require.Equal(t, 0, pendingCount)
+		})
+	})
+
+	t.Run("Accept post-dequeue done recheck and Close acceptCh drain", func(t *testing.T) {
+		ln := &closeStubListener{closed: make(chan struct{})}
+		wl := newUnstartedWebsocketListener(ln)
+		wl.acceptCh = make(chan net.Conn, 2)
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		// Simulate a connection queued in acceptCh and closed simultaneously with serveErr.
+		wl.mu.Lock()
+		wl.serveErr = errors.New("serve boom")
+		wl.mu.Unlock()
+		wl.acceptCh <- c1
+		wl.closeOnce.Do(func() { close(wl.done) })
+
+		// Drain via Accept() when both <-p.done and <-p.acceptCh are ready (run loop to hit inner <-p.done).
+		for range 20 {
+			c3, c4 := net.Pipe()
+			wl2 := newUnstartedWebsocketListener(&closeStubListener{closed: make(chan struct{})})
+			wl2.acceptCh = make(chan net.Conn, 1)
+			wl2.mu.Lock()
+			wl2.serveErr = errors.New("serve boom")
+			wl2.mu.Unlock()
+			wl2.acceptCh <- c3
+			wl2.closeOnce.Do(func() { close(wl2.done) })
+
+			got, err := wl2.Accept()
+			require.Nil(t, got)
+			require.ErrorIs(t, err, ErrWebsocketListenerClosed)
+			require.Contains(t, err.Error(), "serve boom")
+			_ = c3.Close()
+			_ = c4.Close()
+		}
+
+		// Ensure Close() drains any remaining conn in acceptCh and closes it.
+		require.ErrorContains(t, wl.Close(), "serve boom")
+		_, err := c2.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+	})
 }

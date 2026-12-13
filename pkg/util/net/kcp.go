@@ -30,7 +30,9 @@ type KCPListener struct {
 	acceptCh chan net.Conn
 	done     chan struct{}
 
+	wg        sync.WaitGroup
 	closeOnce sync.Once
+	closeErr  error
 }
 
 func ListenKcp(address string) (l *KCPListener, err error) {
@@ -53,7 +55,9 @@ func ListenKcp(address string) (l *KCPListener, err error) {
 		done:     make(chan struct{}),
 	}
 
-	go l.runAcceptLoop(listener.AcceptKCP)
+	l.wg.Go(func() {
+		l.runAcceptLoop(listener.AcceptKCP)
+	})
 	return l, err
 }
 
@@ -111,9 +115,20 @@ func (l *KCPListener) Accept() (net.Conn, error) {
 	select {
 	case <-l.done:
 		return nil, ErrKCPListenerClosed
+	default:
+	}
+	select {
+	case <-l.done:
+		return nil, ErrKCPListenerClosed
 	case conn, ok := <-l.acceptCh:
 		if !ok {
 			return nil, ErrKCPListenerClosed
+		}
+		select {
+		case <-l.done:
+			_ = conn.Close()
+			return nil, ErrKCPListenerClosed
+		default:
 		}
 		return conn, nil
 	}
@@ -122,7 +137,10 @@ func (l *KCPListener) Accept() (net.Conn, error) {
 func (l *KCPListener) Close() error {
 	l.closeOnce.Do(func() {
 		close(l.done)
-		l.listener.Close()
+		if l.listener != nil {
+			l.closeErr = l.listener.Close()
+		}
+		l.wg.Wait()
 		// Drain any connections already buffered but not yet accepted so
 		// they are torn down instead of leaking until their deadline.
 		for {
@@ -134,7 +152,7 @@ func (l *KCPListener) Close() error {
 			}
 		}
 	})
-	return nil
+	return l.closeErr
 }
 
 func (l *KCPListener) Addr() net.Addr {
@@ -142,9 +160,18 @@ func (l *KCPListener) Addr() net.Addr {
 }
 
 func NewKCPConnFromUDP(conn *net.UDPConn, connected bool, raddr string) (net.Conn, error) {
+	if conn == nil {
+		return nil, errors.New("udp conn is nil")
+	}
+	if raddr == "" {
+		return nil, errors.New("invalid remote udp address")
+	}
 	udpAddr, err := net.ResolveUDPAddr("udp", raddr)
 	if err != nil {
 		return nil, err
+	}
+	if udpAddr == nil || udpAddr.IP == nil || udpAddr.Port == 0 {
+		return nil, errors.New("invalid remote udp address")
 	}
 	var pConn net.PacketConn = conn
 	if connected {

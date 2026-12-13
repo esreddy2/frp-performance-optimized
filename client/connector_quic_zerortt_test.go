@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -355,4 +356,93 @@ func TestQUICConnectorEnable0RTTWarningOnRepeatedReconnectFailures(t *testing.T)
 	defer connector2.Close()
 	require.ErrorContains(t, connector2.Open(), "quicBindPort")
 	require.Equal(t, 2, countEnable0RttWarningLines(readLogs()))
+}
+
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("FD counting requires /proc/self/fd on Linux")
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	return len(entries)
+}
+
+func TestQUICConnectorLocalIPDialFailureClosesUDPSocket(t *testing.T) {
+	t.Run("invalid ConnectServerLocalIP returns error", func(t *testing.T) {
+		cfg := &v1.ClientCommonConfig{
+			ServerAddr: "127.0.0.1",
+			ServerPort: 7000,
+		}
+		cfg.Transport.Protocol = "quic"
+		require.NoError(t, cfg.Complete())
+		cfg.Transport.ConnectServerLocalIP = "not-an-ip"
+
+		connector := NewConnector(context.Background(), cfg)
+		defer connector.Close()
+		err := connector.Open()
+		require.ErrorContains(t, err, "invalid ConnectServerLocalIP")
+	})
+
+	t.Run("failed tr.Dial closes udpConn without leaking FDs", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		cfg := &v1.ClientCommonConfig{
+			ServerAddr: "127.0.0.1",
+			ServerPort: 7000,
+		}
+		cfg.Transport.Protocol = "quic"
+		require.NoError(t, cfg.Complete())
+		cfg.Transport.ConnectServerLocalIP = "127.0.0.1"
+
+		connector := NewConnector(ctx, cfg)
+		defer connector.Close()
+
+		// Warm up once before taking FD baseline.
+		require.ErrorContains(t, connector.Open(), "quicBindPort")
+		fdsBefore := countOpenFDs(t)
+
+		for range 10 {
+			err := connector.Open()
+			require.ErrorContains(t, err, "quicBindPort")
+		}
+
+		fdsAfter := countOpenFDs(t)
+		require.LessOrEqual(t, fdsAfter, fdsBefore, "failed ConnectServerLocalIP QUIC Dials leaked UDP FDs: before=%d after=%d", fdsBefore, fdsAfter)
+	})
+
+	t.Run("successful LocalIP dial binds local IP and Close releases udpConn", func(t *testing.T) {
+		port, caFile := startTestQUICServer(t)
+
+		cfg := &v1.ClientCommonConfig{
+			ServerAddr: "127.0.0.1",
+			ServerPort: port,
+		}
+		cfg.Transport.Protocol = "quic"
+		require.NoError(t, cfg.Complete())
+		cfg.Transport.ConnectServerLocalIP = "127.0.0.1"
+		cfg.Transport.TLS.TrustedCaFile = caFile
+		cfg.Transport.TLS.ServerName = "example.com"
+
+		connector := NewConnector(context.Background(), cfg)
+		require.NoError(t, connector.Open())
+
+		impl := connector.(*defaultConnectorImpl)
+		localAddr, ok := impl.quicConn.LocalAddr().(*net.UDPAddr)
+		require.True(t, ok)
+		require.Equal(t, "127.0.0.1", localAddr.IP.String())
+		require.NotZero(t, localAddr.Port)
+
+		stream, err := connector.Connect()
+		require.NoError(t, err)
+		require.NoError(t, stream.Close())
+
+		require.NoError(t, connector.Close())
+
+		// udpConn must be closed synchronously so the local UDP port can be rebound immediately.
+		rebound, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: localAddr.Port})
+		require.NoError(t, err, "connector.Close() did not close local QUIC UDP socket")
+		require.NoError(t, rebound.Close())
+	})
 }
