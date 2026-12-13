@@ -27,7 +27,7 @@ Update the version string in `pkg/util/version/version.go`:
 var version = "0.X.0"
 ```
 
-Commit and push to `dev`:
+Commit and push to `main`:
 
 ```bash
 git add pkg/util/version/version.go Release.md
@@ -79,15 +79,9 @@ The compatibility floor is a support-policy decision, not a value that should
 change every release. Update `FRP_COMPAT_FLOOR_VERSION` only when the declared
 compatibility window changes.
 
-## 4. Merge dev → master
+## 4. Verify CI on `main`
 
-Create a PR from `dev` to `master`:
-
-```bash
-gh pr create --base main --head dev --title "bump version"
-```
-
-Wait for CI to pass, then merge using **merge commit** (not squash).
+Wait for CI checks to pass on `main` before tagging the release.
 
 ## 5. Tag the Release
 
@@ -103,7 +97,7 @@ git push frp vX.Y.Z
 Manually trigger the `goreleaser` workflow in GitHub Actions:
 
 ```bash
-gh workflow run goreleaser --ref master
+gh workflow run goreleaser --ref main
 ```
 
 GoReleaser will:
