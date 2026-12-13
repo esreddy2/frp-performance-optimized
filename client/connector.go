@@ -88,9 +88,10 @@ type defaultConnectorImpl struct {
 	ctx context.Context
 	cfg *v1.ClientCommonConfig
 
-	mu         sync.Mutex
-	muxSession *fmux.Session
-	quicConn   *quic.Conn
+	mu                 sync.Mutex
+	muxSession         *fmux.Session
+	quicConn           *quic.Conn
+	enable0RTTWarnOnce sync.Once
 }
 
 func NewConnector(ctx context.Context, cfg *v1.ClientCommonConfig) Connector {
@@ -182,6 +183,12 @@ func (c *defaultConnectorImpl) Open() error {
 			// is opened with quic.DialAddr, never with quic.DialAddrEarly:
 			// the first message frp sends on a QUIC connection carries the
 			// client's credential, and 0-RTT early data is replayable.
+			c.enable0RTTWarnOnce.Do(func() {
+				xl.Warnf(
+					"transport.quic.enable0Rtt is set, but QUIC 0-RTT early data is disabled for replay safety; " +
+						"this option only enables the address validation token cache",
+				)
+			})
 			quicConfig.TokenStore = quic.NewLRUTokenStore(100, 10)
 		}
 		serverAddr := net.JoinHostPort(c.cfg.ServerAddr, strconv.Itoa(c.cfg.ServerPort))

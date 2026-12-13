@@ -17,8 +17,13 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	frplog "github.com/fatedier/frp/pkg/util/log"
 )
 
 // frp must never use QUIC 0-RTT. The first message frp sends on a QUIC
@@ -129,4 +135,224 @@ func TestQUICConnectorDoesNotUse0RTT(t *testing.T) {
 		rtCancel()
 		require.NoError(t, impl.quicConn.CloseWithError(0, ""))
 	}
+}
+
+// captureQUICWarnLogs redirects frplog via InitLogger so updates are
+// synchronized with loggerMu against concurrent readers (e.g. background
+// goroutines from other tests). Callers and subtests MUST NOT call t.Parallel()
+// because frplog is process-global.
+func captureQUICWarnLogs(t *testing.T) func() string {
+	t.Helper()
+	logFile := filepath.Join(t.TempDir(), "quic-warn.log")
+	frplog.InitLogger(logFile, "warn", 1, true)
+	t.Cleanup(func() {
+		frplog.InitLogger("console", "info", 1, false)
+	})
+	return func() string {
+		data, err := os.ReadFile(logFile)
+		if errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+		require.NoError(t, err)
+		return string(data)
+	}
+}
+
+func countEnable0RttWarningLines(output string) int {
+	count := 0
+	for line := range strings.SplitSeq(output, "\n") {
+		lower := strings.ToLower(line)
+		if ((strings.Contains(lower, "0-rtt") || strings.Contains(lower, "0rtt")) &&
+			(strings.Contains(lower, "disabled") || strings.Contains(lower, "token"))) ||
+			strings.Contains(lower, "enable0rtt") {
+			count++
+		}
+	}
+	return count
+}
+
+func startTestQUICServer(t *testing.T) (port int, caFile string) {
+	t.Helper()
+	serverCert, serverKey := generateSelfSignedCert(t, "example.com")
+	certificate, err := tls.X509KeyPair(serverCert, serverKey)
+	require.NoError(t, err)
+
+	caFile = filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caFile, serverCert, 0o600))
+
+	serverTLS := &tls.Config{
+		Certificates:           []tls.Certificate{certificate},
+		NextProtos:             []string{"frp"},
+		SessionTicketsDisabled: true,
+	}
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	quicTransport := &quic.Transport{Conn: udpConn}
+	t.Cleanup(func() { _ = quicTransport.Close() })
+
+	listener, err := quicTransport.Listen(serverTLS, &quic.Config{Allow0RTT: false})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		for {
+			if _, err := listener.Accept(t.Context()); err != nil {
+				return
+			}
+		}
+	}()
+
+	return udpConn.LocalAddr().(*net.UDPAddr).Port, caFile
+}
+
+func TestQUICConnectorEnable0RTTLogsWarningOnce(t *testing.T) {
+	readLogs := captureQUICWarnLogs(t)
+	port, caFile := startTestQUICServer(t)
+
+	cfg := &v1.ClientCommonConfig{
+		ServerAddr: "127.0.0.1",
+		ServerPort: port,
+	}
+	cfg.Transport.Protocol = "quic"
+	require.NoError(t, cfg.Complete())
+	cfg.Transport.TLS.TrustedCaFile = caFile
+	cfg.Transport.TLS.ServerName = "example.com"
+	cfg.Transport.QUIC.Enable0RTT = new(true)
+
+	connector := NewConnector(context.Background(), cfg)
+	defer connector.Close()
+
+	for range 3 {
+		require.NoError(t, connector.Open())
+		stream, err := connector.Connect()
+		require.NoError(t, err)
+		require.NoError(t, stream.Close())
+
+		impl := connector.(*defaultConnectorImpl)
+		tlsConfig, err := impl.clientTLSConfig()
+		require.NoError(t, err)
+		require.Nil(t, tlsConfig.ClientSessionCache)
+		require.False(t, impl.quicConn.ConnectionState().Used0RTT)
+	}
+
+	logged := readLogs()
+	require.Equal(t, 1, countEnable0RttWarningLines(logged))
+	require.Contains(t, logged, "enable0Rtt")
+	require.Contains(t, logged, "0-RTT")
+	require.Contains(t, logged, "disabled")
+	require.Contains(t, logged, "token")
+
+	// A new connector instance (e.g. on reconnect) logs the warning once for itself.
+	connector2 := NewConnector(context.Background(), cfg)
+	defer connector2.Close()
+	require.NoError(t, connector2.Open())
+
+	logged = readLogs()
+	require.Equal(t, 2, countEnable0RttWarningLines(logged))
+}
+
+func TestQUICConnectorEnable0RTTFalseDoesNotLogWarning(t *testing.T) {
+	port, caFile := startTestQUICServer(t)
+
+	t.Run("explicit false", func(t *testing.T) {
+		readLogs := captureQUICWarnLogs(t)
+		cfg := &v1.ClientCommonConfig{
+			ServerAddr: "127.0.0.1",
+			ServerPort: port,
+		}
+		cfg.Transport.Protocol = "quic"
+		require.NoError(t, cfg.Complete())
+		cfg.Transport.TLS.TrustedCaFile = caFile
+		cfg.Transport.TLS.ServerName = "example.com"
+		cfg.Transport.QUIC.Enable0RTT = new(false)
+
+		connector := NewConnector(context.Background(), cfg)
+		defer connector.Close()
+		require.NoError(t, connector.Open())
+		logged := readLogs()
+		require.Equal(t, 0, countEnable0RttWarningLines(logged))
+		require.NotContains(t, logged, "enable0Rtt")
+	})
+
+	t.Run("nil", func(t *testing.T) {
+		readLogs := captureQUICWarnLogs(t)
+		cfg := &v1.ClientCommonConfig{
+			ServerAddr: "127.0.0.1",
+			ServerPort: port,
+		}
+		cfg.Transport.Protocol = "quic"
+		require.NoError(t, cfg.Complete())
+		cfg.Transport.TLS.TrustedCaFile = caFile
+		cfg.Transport.TLS.ServerName = "example.com"
+		cfg.Transport.QUIC.Enable0RTT = nil
+
+		connector := NewConnector(context.Background(), cfg)
+		defer connector.Close()
+		require.NoError(t, connector.Open())
+		logged := readLogs()
+		require.Equal(t, 0, countEnable0RttWarningLines(logged))
+		require.NotContains(t, logged, "enable0Rtt")
+	})
+
+	t.Run("non-quic protocol with Enable0RTT true", func(t *testing.T) {
+		readLogs := captureQUICWarnLogs(t)
+		cfg := &v1.ClientCommonConfig{
+			ServerAddr: "127.0.0.1",
+			ServerPort: 7000,
+		}
+		cfg.Transport.Protocol = "tcp"
+		require.NoError(t, cfg.Complete())
+		cfg.Transport.TCPMux = new(false)
+		cfg.Transport.QUIC.Enable0RTT = new(true)
+
+		connector := NewConnector(context.Background(), cfg)
+		defer connector.Close()
+		require.NoError(t, connector.Open())
+		logged := readLogs()
+		require.Equal(t, 0, countEnable0RttWarningLines(logged))
+		require.NotContains(t, logged, "enable0Rtt")
+	})
+}
+
+func TestQUICConnectorEnable0RTTWarningOnRepeatedReconnectFailures(t *testing.T) {
+	readLogs := captureQUICWarnLogs(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cfg := &v1.ClientCommonConfig{
+		ServerAddr: "127.0.0.1",
+		ServerPort: 7000,
+	}
+	cfg.Transport.Protocol = "quic"
+	require.NoError(t, cfg.Complete())
+	cfg.Transport.TLS.UseSystemCa = true
+	cfg.Transport.QUIC.Enable0RTT = new(true)
+
+	connector := NewConnector(ctx, cfg)
+	defer connector.Close()
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers+2)
+	for range workers {
+		wg.Go(func() {
+			errs <- connector.Open()
+		})
+	}
+	wg.Wait()
+	for range 2 {
+		errs <- connector.Open()
+	}
+	close(errs)
+
+	for err := range errs {
+		require.ErrorContains(t, err, "quicBindPort")
+	}
+	require.Equal(t, 1, countEnable0RttWarningLines(readLogs()))
+
+	connector2 := NewConnector(ctx, cfg)
+	defer connector2.Close()
+	require.ErrorContains(t, connector2.Open(), "quicBindPort")
+	require.Equal(t, 2, countEnable0RttWarningLines(readLogs()))
 }
