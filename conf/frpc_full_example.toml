@@ -406,6 +406,10 @@ crtPath = "./server.crt"
 keyPath = "./server.key"
 hostHeaderRewrite = "127.0.0.1"
 requestHeaders.set.x-from-where = "frp"
+# Path to a PEM-encoded CA certificate file used to verify the backend HTTPS server's certificate.
+# When unset or empty, certificate verification is skipped by default for backward compatibility.
+# If hostHeaderRewrite is also set, its host is used as the TLS ServerName during verification.
+# trustedCaFile = "./ca.crt"
 
 [[proxies]]
 name = "plugin_http2https"
@@ -416,6 +420,10 @@ type = "http2https"
 localAddr = "127.0.0.1:443"
 hostHeaderRewrite = "127.0.0.1"
 requestHeaders.set.x-from-where = "frp"
+# Path to a PEM-encoded CA certificate file used to verify the backend HTTPS server's certificate.
+# When unset or empty, certificate verification is skipped by default for backward compatibility.
+# If hostHeaderRewrite is also set, its host is used as the TLS ServerName during verification.
+# trustedCaFile = "./ca.crt"
 
 [[proxies]]
 name = "plugin_http2http"
