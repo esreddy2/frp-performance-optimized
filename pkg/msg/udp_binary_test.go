@@ -11,6 +11,7 @@ package msg
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"net"
 	"strconv"
 	"testing"
@@ -138,6 +139,103 @@ func TestUDPPacketBinaryEncodeRejectsInvalidPackets(t *testing.T) {
 		RemoteAddr: &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Zone: string(bytes.Repeat([]byte{'z'}, 255))},
 	})
 	require.ErrorContains(t, err, "frame payload length")
+}
+
+func TestUDPPacketBinaryEncodeGuardsAndTightCapacity(t *testing.T) {
+	localIPv4 := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1234}
+	remoteIPv4 := &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 54321}
+
+	var typedNil *UDPPacket
+	for _, fn := range []func(*UDPPacket) ([]byte, error){EncodeUDPPacketBinary, EncodeUDPPacketBinaryPayload} {
+		_, err := fn(nil)
+		require.ErrorContains(t, err, "nil UDP packet")
+		_, err = fn(typedNil)
+		require.ErrorContains(t, err, "nil UDP packet")
+	}
+
+	for _, pkt := range []*UDPPacket{
+		{},
+		{LocalAddr: localIPv4},
+	} {
+		_, err := EncodeUDPPacketBinaryPayload(pkt)
+		require.ErrorContains(t, err, "missing remote address")
+	}
+
+	_, err := EncodeUDPPacketBinaryPayload(&UDPPacket{
+		Content:    make([]byte, MaxUDPPayloadSize+1),
+		RemoteAddr: remoteIPv4,
+	})
+	require.ErrorContains(t, err, "exceeds limit")
+
+	var buf bytes.Buffer
+	rw := NewV2BinaryUDPPacketReadWriter(&buf)
+	require.ErrorContains(t, rw.WriteMsg(nil), "nil message")
+	require.ErrorContains(t, rw.WriteMsg(typedNil), "nil UDP packet")
+	require.ErrorContains(t, rw.WriteMsg(&UDPPacket{}), "missing remote address")
+	require.ErrorContains(t, rw.WriteMsg(&UDPPacket{LocalAddr: localIPv4}), "missing remote address")
+	require.ErrorContains(t, rw.WriteMsg(UDPPacket{}), "missing remote address")
+	require.NoError(t, rw.WriteMsg(&Ping{Timestamp: 7}))
+
+	for _, pkt := range []*UDPPacket{
+		{
+			Content:    []byte("tight-capacity"),
+			LocalAddr:  localIPv4,
+			RemoteAddr: remoteIPv4,
+		},
+		{
+			Content:    bytes.Repeat([]byte{0xab}, MaxUDPPayloadSize),
+			RemoteAddr: remoteIPv4,
+		},
+	} {
+		body, err := EncodeUDPPacketBinary(pkt)
+		require.NoError(t, err)
+		require.Equal(t, len(body), cap(body), "EncodeUDPPacketBinary should not leave unused headroom")
+
+		payload, err := EncodeUDPPacketBinaryPayload(pkt)
+		require.NoError(t, err)
+		require.Equal(t, len(payload), cap(payload))
+		require.Equal(t, V2TypeUDPPacketBinary, binary.BigEndian.Uint16(payload[:2]))
+		require.Equal(t, body, payload[2:])
+	}
+}
+
+type discardReadWriter struct{}
+
+func (discardReadWriter) Read([]byte) (int, error)    { return 0, io.EOF }
+func (discardReadWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestUDPPacketBinaryAllocations(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("testing.AllocsPerRun is skewed under -race (sync.Pool drops pooled buffers)")
+	}
+	packet := &UDPPacket{
+		Content:    bytes.Repeat([]byte{0x5a}, 1200),
+		LocalAddr:  &net.UDPAddr{IP: net.ParseIP("192.0.2.2"), Port: 23456},
+		RemoteAddr: &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 12345},
+	}
+	rw := NewV2BinaryUDPPacketReadWriter(discardReadWriter{})
+
+	var sink []byte
+	require.Equal(t, float64(1), testing.AllocsPerRun(100, func() {
+		var err error
+		sink, err = EncodeUDPPacketBinary(packet)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}))
+	require.Equal(t, float64(1), testing.AllocsPerRun(100, func() {
+		var err error
+		sink, err = EncodeUDPPacketBinaryPayload(packet)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}))
+	require.Equal(t, float64(2), testing.AllocsPerRun(100, func() {
+		if err := rw.WriteMsg(packet); err != nil {
+			t.Fatal(err)
+		}
+	}))
+	_ = sink
 }
 
 func TestV2BinaryUDPPacketReadWriterPreservesOtherMessages(t *testing.T) {

@@ -42,28 +42,28 @@ type binaryUDPAddr struct {
 // EncodeUDPPacketBinary encodes the body of a V2 binary UDP packet message.
 // RemoteAddr is required by the UDP forwarding path.
 func EncodeUDPPacketBinary(packet *UDPPacket) ([]byte, error) {
-	if packet == nil {
-		return nil, fmt.Errorf("nil UDP packet")
-	}
-	if packet.RemoteAddr == nil {
-		return nil, fmt.Errorf("UDP packet missing remote address")
-	}
-	if len(packet.Content) > MaxUDPPayloadSize {
-		return nil, fmt.Errorf("UDP payload length %d exceeds limit %d", len(packet.Content), MaxUDPPayloadSize)
-	}
-
-	payload, err := EncodeUDPPacketBinaryPayload(packet)
-	if err != nil {
-		return nil, err
-	}
-	return payload[2:], nil
+	return encodeUDPPacketBinary(packet, 0)
 }
 
 // EncodeUDPPacketBinaryPayload encodes a V2 binary UDP packet directly into a contiguous
 // wire message payload slice prefixed with V2TypeUDPPacketBinary.
 func EncodeUDPPacketBinaryPayload(packet *UDPPacket) ([]byte, error) {
+	payload, err := encodeUDPPacketBinary(packet, 2)
+	if err != nil {
+		return nil, err
+	}
+	binary.BigEndian.PutUint16(payload[:2], V2TypeUDPPacketBinary)
+	return payload, nil
+}
+
+// encodeUDPPacketBinary encodes the packet body after headroom free bytes at
+// the start of the returned buffer.
+func encodeUDPPacketBinary(packet *UDPPacket, headroom int) ([]byte, error) {
 	if packet == nil {
 		return nil, fmt.Errorf("nil UDP packet")
+	}
+	if packet.RemoteAddr == nil {
+		return nil, fmt.Errorf("UDP packet missing remote address")
 	}
 	if len(packet.Content) > MaxUDPPayloadSize {
 		return nil, fmt.Errorf("UDP payload length %d exceeds limit %d", len(packet.Content), MaxUDPPayloadSize)
@@ -92,18 +92,18 @@ func EncodeUDPPacketBinaryPayload(packet *UDPPacket) ([]byte, error) {
 		return nil, fmt.Errorf("v2 frame payload length %d exceeds limit %d", 2+bodyLen, wire.DefaultMaxFramePayloadSize)
 	}
 
-	payload := make([]byte, 2+bodyLen)
-	binary.BigEndian.PutUint16(payload[:2], V2TypeUDPPacketBinary)
-	payload[2] = flags
-	offset := 3
+	buf := make([]byte, headroom+bodyLen)
+	body := buf[headroom:]
+	body[0] = flags
+	offset := 1
 	if flags&udpPacketFlagLocalAddr != 0 {
-		offset = putBinaryUDPAddr(payload, offset, localAddr)
+		offset = putBinaryUDPAddr(body, offset, localAddr)
 	}
-	offset = putBinaryUDPAddr(payload, offset, remoteAddr)
-	binary.BigEndian.PutUint16(payload[offset:offset+2], uint16(len(packet.Content)))
+	offset = putBinaryUDPAddr(body, offset, remoteAddr)
+	binary.BigEndian.PutUint16(body[offset:offset+2], uint16(len(packet.Content)))
 	offset += 2
-	copy(payload[offset:], packet.Content)
-	return payload, nil
+	copy(body[offset:], packet.Content)
+	return buf, nil
 }
 
 // DecodeUDPPacketBinary decodes a V2 binary UDP packet body and returns data
