@@ -252,7 +252,9 @@ func (sv *XTCPVisitor) getTunnelConn(ctx context.Context) (net.Conn, error) {
 	if err == nil {
 		return conn, nil
 	}
-	sv.session.Close()
+	if !errors.Is(err, ErrNoTunnelSession) {
+		sv.session.Close()
+	}
 
 	select {
 	case sv.startTunnelCh <- struct{}{}:
@@ -342,9 +344,10 @@ type TunnelSession interface {
 }
 
 type KCPTunnelSession struct {
-	session *fmux.Session
-	lConn   *net.UDPConn
-	mu      sync.RWMutex
+	session  *fmux.Session
+	lConn    *net.UDPConn
+	closeGen uint64
+	mu       sync.RWMutex
 }
 
 func NewKCPTunnelSession() TunnelSession {
@@ -352,8 +355,31 @@ func NewKCPTunnelSession() TunnelSession {
 }
 
 func (ks *KCPTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error {
+	if ks == nil {
+		return errors.New("kcp tunnel session is nil")
+	}
+	if listenConn == nil {
+		return errors.New("listen conn is nil")
+	}
+	if raddr == nil {
+		return errors.New("remote addr is nil")
+	}
+	localAddr := listenConn.LocalAddr()
+	if localAddr == nil {
+		return errors.New("listen conn local addr is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	ks.mu.RLock()
+	gen := ks.closeGen
+	ks.mu.RUnlock()
+
 	listenConn.Close()
-	laddr, _ := net.ResolveUDPAddr("udp", listenConn.LocalAddr().String())
+	laddr, _ := net.ResolveUDPAddr("udp", localAddr.String())
 	lConn, err := net.DialUDP("udp", laddr, raddr)
 	if err != nil {
 		return fmt.Errorf("dial udp error: %v", err)
@@ -371,16 +397,39 @@ func (ks *KCPTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, r
 	session, err := fmux.Client(remote, fmuxCfg)
 	if err != nil {
 		remote.Close()
+		_ = lConn.Close()
 		return fmt.Errorf("initial client session error: %v", err)
 	}
+
 	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			_ = session.Close()
+			_ = lConn.Close()
+			return err
+		}
+	}
+	if ks.closeGen != gen {
+		_ = session.Close()
+		_ = lConn.Close()
+		return errors.New("tunnel session closed during init")
+	}
+	if ks.session != nil {
+		_ = ks.session.Close()
+	}
+	if ks.lConn != nil {
+		_ = ks.lConn.Close()
+	}
 	ks.session = session
 	ks.lConn = lConn
-	ks.mu.Unlock()
 	return nil
 }
 
 func (ks *KCPTunnelSession) OpenConn(_ context.Context) (net.Conn, error) {
+	if ks == nil {
+		return nil, ErrNoTunnelSession
+	}
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
 	session := ks.session
@@ -391,8 +440,12 @@ func (ks *KCPTunnelSession) OpenConn(_ context.Context) (net.Conn, error) {
 }
 
 func (ks *KCPTunnelSession) Close() {
+	if ks == nil {
+		return
+	}
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
+	ks.closeGen++
 	if ks.session != nil {
 		_ = ks.session.Close()
 		ks.session = nil
@@ -406,6 +459,7 @@ func (ks *KCPTunnelSession) Close() {
 type QUICTunnelSession struct {
 	session    *quic.Conn
 	listenConn *net.UDPConn
+	closeGen   uint64
 	mu         sync.RWMutex
 
 	clientCfg *v1.ClientCommonConfig
@@ -418,6 +472,32 @@ func NewQUICTunnelSession(clientCfg *v1.ClientCommonConfig) TunnelSession {
 }
 
 func (qs *QUICTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error {
+	if qs == nil {
+		return errors.New("quic tunnel session is nil")
+	}
+	if qs.clientCfg == nil {
+		return errors.New("client config is nil")
+	}
+	if ctx == nil {
+		return errors.New("context is nil")
+	}
+	if listenConn == nil {
+		return errors.New("listen conn is nil")
+	}
+	if raddr == nil {
+		return errors.New("remote addr is nil")
+	}
+	if listenConn.LocalAddr() == nil {
+		return errors.New("listen conn local addr is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	qs.mu.RLock()
+	gen := qs.closeGen
+	qs.mu.RUnlock()
+
 	// XTCP peer proxies generate an ephemeral self-signed certificate via
 	// transport.NewServerTLSConfig("", "", ""), so no CA trust root is available
 	// on the visitor side; peer authentication is performed via the nathole SecretKey.
@@ -440,13 +520,30 @@ func (qs *QUICTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, 
 		return fmt.Errorf("dial quic error: %v", err)
 	}
 	qs.mu.Lock()
+	defer qs.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		_ = quicConn.CloseWithError(0, "")
+		return err
+	}
+	if qs.closeGen != gen {
+		_ = quicConn.CloseWithError(0, "")
+		return errors.New("tunnel session closed during init")
+	}
+	if qs.session != nil {
+		_ = qs.session.CloseWithError(0, "")
+	}
+	if qs.listenConn != nil && qs.listenConn != listenConn {
+		_ = qs.listenConn.Close()
+	}
 	qs.session = quicConn
 	qs.listenConn = listenConn
-	qs.mu.Unlock()
 	return nil
 }
 
 func (qs *QUICTunnelSession) OpenConn(ctx context.Context) (net.Conn, error) {
+	if qs == nil {
+		return nil, ErrNoTunnelSession
+	}
 	qs.mu.RLock()
 	defer qs.mu.RUnlock()
 	session := qs.session
@@ -461,8 +558,12 @@ func (qs *QUICTunnelSession) OpenConn(ctx context.Context) (net.Conn, error) {
 }
 
 func (qs *QUICTunnelSession) Close() {
+	if qs == nil {
+		return
+	}
 	qs.mu.Lock()
 	defer qs.mu.Unlock()
+	qs.closeGen++
 	if qs.session != nil {
 		_ = qs.session.CloseWithError(0, "")
 		qs.session = nil
