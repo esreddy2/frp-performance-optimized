@@ -28,7 +28,7 @@
     "eslint-plugin-vue": "^10.13.0",
     "npm-run-all2": "^9.0.4",
     "prettier": "^3.10.1",
-    "sass": "^1.106.1",
+    "sass": "^1.109.0",
     "terser": "^5.51.4",
     "typescript": "^5.9.3",
     "unplugin-auto-import": "^21.1.0",
